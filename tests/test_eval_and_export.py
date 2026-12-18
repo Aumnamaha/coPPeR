@@ -675,7 +675,7 @@ class TestGGUFV3SpecCompliance:
         p = self._parse_gguf(self.q8_gguf)
         assert p["version"] == 3
         assert p["tensor_count"] == 21
-        assert p["meta"]["general.file_type"] == 8  # MOSTLY_Q8_0
+        assert p["meta"]["general.file_type"] == 7  # llama_ftype MOSTLY_Q8_0
         assert p["meta"]["general.parameter_count"] == self.expected_params
         breakdown: dict[int, int] = {}
         for t in p["tensors"]:

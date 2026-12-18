@@ -28,10 +28,10 @@ Per-tensor dtype policy:
 * ``--quant f16``: every non-norm tensor F16 (type 1),
   ``general.file_type = 1`` (MOSTLY_F16).
 * ``--quant q8_0``: ``token_embd.weight`` / ``output.weight`` F16 (type 1);
-  the 196 2-D layer matrices Q8_0 (type 8), ``general.file_type = 8``
-  (MOSTLY_Q8_0 in the official GGUFFileTypes enum — the Sub-Prompt 30 text
-  said 7, but 7 is MOSTLY_Q5_1; the official value 8 is used so llama.cpp
-  classifies the file correctly).
+  the 196 2-D layer matrices Q8_0 (ggml type 8), ``general.file_type = 7``
+  (llama_ftype LLAMA_FTYPE_MOSTLY_Q8_0 = 7 in llama.cpp include/llama.h and
+  gguf-py LlamaFileType — distinct from ggml_type where Q8_0 = 8 and
+  Q5_1 = 7; llama_ftype 8 would mislabel the file as MOSTLY_Q5_0).
 
 RoPE layout finding (documented per Sub-Prompt 30):
 ``src/model.py`` ``_apply_rotary_emb`` (lines 113-133; specifically lines
@@ -109,9 +109,11 @@ GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 GGUF_TYPE_UINT64 = 10
 
-# GGUFFileTypes (gguf-py constants): MOSTLY_F16=1, MOSTLY_Q8_0=8
+# llama_ftype (llama.cpp include/llama.h / gguf-py LlamaFileType):
+# MOSTLY_F16=1, MOSTLY_Q8_0=7 (NOT 8 — 8 is MOSTLY_Q5_0; ggml_type Q8_0=8
+# is a different enum and must not be used for general.file_type)
 GGUF_FILE_TYPE_MOSTLY_F16 = 1
-GGUF_FILE_TYPE_MOSTLY_Q8_0 = 8
+GGUF_FILE_TYPE_MOSTLY_Q8_0 = 7
 
 # llama.cpp tokenizer token_type ids: NORMAL=1, CONTROL=3 (special)
 TOKEN_TYPE_NORMAL = 1
