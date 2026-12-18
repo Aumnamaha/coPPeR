@@ -182,7 +182,14 @@ def intended_layout_bytes(
 
 
 def _read_len_prefixed_str(f: Any) -> str:
+    """Legacy exporter string: u32 length + UTF-8 bytes (non-spec files)."""
     n = struct.unpack("<I", f.read(4))[0]
+    return f.read(n).decode("utf-8", "replace")
+
+
+def _read_len_prefixed_str64(f: Any) -> str:
+    """GGUF spec string (gguf_string_t): u64 length + UTF-8 bytes."""
+    n = struct.unpack("<Q", f.read(8))[0]
     return f.read(n).decode("utf-8", "replace")
 
 
@@ -191,16 +198,42 @@ def _parse_metadata_spec(f: Any, count: int) -> tuple[dict[str, Any], list[str]]
     meta: dict[str, Any] = {}
     notes: list[str] = []
     for _ in range(count):
-        key = _read_len_prefixed_str(f)
+        key = _read_len_prefixed_str64(f)
         vtype = struct.unpack("<I", f.read(4))[0]
         tname = SPEC_META_TYPE_NAMES.get(vtype, f"UNKNOWN({vtype})")
         if vtype == 8:  # STRING
             n = struct.unpack("<Q", f.read(8))[0]
             meta[key] = f.read(n).decode("utf-8", "replace")
-        elif vtype == 9:  # ARRAY
-            n = struct.unpack("<Q", f.read(8))[0]
+        elif vtype == 9:  # ARRAY: u32 elem type + u64 count + elems
             etype = struct.unpack("<I", f.read(4))[0]
-            meta[key] = f"<ARRAY len={n} elem={SPEC_META_TYPE_NAMES.get(etype, etype)}>"
+            n = struct.unpack("<Q", f.read(8))[0]
+            etname = SPEC_META_TYPE_NAMES.get(etype, str(etype))
+            preview: list[str] = []
+            for i in range(n):
+                # Every element payload MUST be consumed to keep the stream
+                # in sync; only the first few are kept as a report preview.
+                if etype == 8:  # STRING element: u64 length + UTF-8 bytes
+                    ln = struct.unpack("<Q", f.read(8))[0]
+                    if i < 4:
+                        preview.append(f.read(ln).decode("utf-8", "replace"))
+                    else:
+                        f.read(ln)
+                elif etype in (4, 5, 6):  # UINT32 / INT32 / FLOAT32
+                    raw = f.read(4)
+                    if i < 4:
+                        fmt = {4: "<I", 5: "<i", 6: "<f"}[etype]
+                        preview.append(str(struct.unpack(fmt, raw)[0]))
+                elif etype in (0, 1, 2, 3, 7):  # 8/16-bit scalars + BOOL
+                    f.read({0: 1, 1: 1, 2: 2, 3: 2, 7: 1}[etype])
+                elif etype in (10, 11, 12):  # UINT64 / INT64 / FLOAT64
+                    f.read(8)
+                else:
+                    notes.append(
+                        f"unsupported metadata array element type {etype} "
+                        f"for {key!r} — stream may desync"
+                    )
+                    break
+            meta[key] = f"<ARRAY len={n} elem={etname} preview={preview[:4]}>"
             if n > 64:
                 notes.append(f"metadata array {key!r} truncated in report (len={n})")
         elif vtype == 11:  # INT64
@@ -345,7 +378,10 @@ def audit_gguf(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
         tensors: list[dict[str, Any]] = []
         type_counts: Counter[str] = Counter()
         for _ in range(stored_tc):
-            name = _read_len_prefixed_str(f)
+            if spec_tensor_info:
+                name = _read_len_prefixed_str64(f)
+            else:
+                name = _read_len_prefixed_str(f)
             n_dims = struct.unpack("<I", f.read(4))[0]
             dims_raw = f.read(8 * n_dims)
             entry: dict[str, Any] = {"name": name, "n_dims": n_dims}
@@ -407,35 +443,85 @@ def audit_gguf(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
             e *= d
         elems_total += e
         correct_q8 += correct_q8_0_bytes(e)
+
+    # For spec-compliant files (tensor info carries real dims + ggml types),
+    # the authoritative check is declared-type payload size vs the actual
+    # data region; the delta must be pure 32-byte alignment padding.
+    expected_payload: int | None = None
+    if spec_tensor_info and tensors:
+        expected_payload = 0
+        for entry in tensors:
+            gtype_name = entry.get("ggml_type")
+            numel = 1
+            for d in entry.get("dims") or [1]:
+                numel *= int(d)
+            if gtype_name == "F32":
+                expected_payload += numel * 4
+            elif gtype_name == "F16":
+                expected_payload += numel * 2
+            elif gtype_name == "Q8_0":
+                expected_payload += ((numel + 31) // 32) * 34
+            else:
+                incompat.append(
+                    f"tensor {entry.get('name')!r} has unsupported ggml type "
+                    f"{gtype_name!r} — cannot verify payload size"
+                )
+                expected_payload = None
+                break
+
     result["payload_analysis"] = {
         "total_parameters_expected": total_param_count,
         "total_elements_expected": elems_total,
         "bytes_if_all_q8_0_correct": correct_q8,
         "bytes_if_intended_layout": intended,
         "bytes_actually_written_by_buggy_quantizer": buggy_total,
+        "expected_payload_from_declared_types": expected_payload,
         "actual_data_region_bytes": data_bytes,
         "delta_actual_minus_buggy": data_bytes - buggy_total,
+        "delta_actual_minus_expected": (
+            data_bytes - expected_payload if expected_payload is not None else None
+        ),
         "note_delta": (
-            "delta should be small alignment padding (<=31 B per tensor); "
-            "an exact/small delta proves the buggy-quantizer model of the "
-            "file contents"
+            "spec files: delta_actual_minus_expected must be alignment "
+            "padding only (0..31 B per tensor); legacy files: a small "
+            "delta_actual_minus_buggy proves the buggy-quantizer model of "
+            "the file contents"
         ),
     }
 
-    ratio = buggy_total / total_param_count if total_param_count else 0.0
-    result["bytes_per_param_buggy_payload"] = round(ratio, 4)
-    if ratio < 0.9:
-        incompat.append(
-            f"suspicious Q8_0 payload ratio {ratio:.4f} bytes/param (<0.9): "
-            "tensor data is truncated — the buggy _quantize_q8_0 loop only "
-            "covers min(rows, cols) rows per 2-D tensor, so e.g. "
-            "token_embd.weight writes 1536 of 32768 rows (95.3% of the "
-            "embedding missing) and ffn_gate/ffn_up write 1536 of 5632 rows"
-        )
-    elif ratio > 1.25:
-        incompat.append(
-            f"suspicious Q8_0 payload ratio {ratio:.4f} bytes/param (>1.25)"
-        )
+    if expected_payload is not None:
+        delta = data_bytes - expected_payload
+        max_pad = 31 * stored_tc
+        if not (0 <= delta <= max_pad):
+            incompat.append(
+                f"tensor data region ({data_bytes} B) does not match the "
+                f"declared ggml-type payload ({expected_payload} B); delta "
+                f"{delta} B is outside the alignment-padding range "
+                f"0..{max_pad} B"
+            )
+        actual_ratio = data_bytes / total_param_count if total_param_count else 0.0
+        result["bytes_per_param_actual_payload"] = round(actual_ratio, 4)
+        q8_count = sum(1 for e in tensors if e.get("ggml_type") == "Q8_0")
+        if q8_count * 2 > len(tensors) and not (0.9 <= actual_ratio <= 1.25):
+            incompat.append(
+                f"suspicious Q8_0 payload ratio {actual_ratio:.4f} "
+                "bytes/param outside 0.9..1.25 for a Q8_0-dominant file"
+            )
+    else:
+        ratio = buggy_total / total_param_count if total_param_count else 0.0
+        result["bytes_per_param_actual_payload"] = round(ratio, 4)
+        if ratio < 0.9:
+            incompat.append(
+                f"suspicious Q8_0 payload ratio {ratio:.4f} bytes/param (<0.9): "
+                "tensor data is truncated — the buggy _quantize_q8_0 loop only "
+                "covers min(rows, cols) rows per 2-D tensor, so e.g. "
+                "token_embd.weight writes 1536 of 32768 rows (95.3% of the "
+                "embedding missing) and ffn_gate/ffn_up write 1536 of 5632 rows"
+            )
+        elif ratio > 1.25:
+            incompat.append(
+                f"suspicious Q8_0 payload ratio {ratio:.4f} bytes/param (>1.25)"
+            )
 
     file_param_count = meta.get("general.parameter_count")
     if isinstance(file_param_count, int) and file_param_count != total_param_count:
@@ -509,9 +595,8 @@ def audit_hf_export() -> dict[str, Any]:
     else:
         result["safetensors"] = None
         result.setdefault("incompatibilities", []).append(
-            "model.safetensors MISSING — export_gguf.py never saves weights "
-            "into the HF directory, so the HF export is config+tokenizer only "
-            "and cannot be loaded by any framework"
+            "model.safetensors MISSING — the HF export is config+tokenizer "
+            "only and cannot be loaded by any framework"
         )
     result.setdefault("incompatibilities", [])
     return result
@@ -822,7 +907,17 @@ def main() -> None:
             f"  data region: {pa['actual_data_region_bytes']} bytes vs "
             f"buggy-quantizer prediction {pa['bytes_actually_written_by_buggy_quantizer']}"
         )
-        print(f"  bytes/param (actual payload): {aud['bytes_per_param_buggy_payload']}")
+        if pa.get("expected_payload_from_declared_types") is not None:
+            print(
+                f"  declared-type payload: "
+                f"{pa['expected_payload_from_declared_types']} bytes, "
+                f"delta (alignment padding): "
+                f"{pa['delta_actual_minus_expected']} bytes"
+            )
+        print(
+            f"  bytes/param (actual payload): "
+            f"{aud.get('bytes_per_param_actual_payload')}"
+        )
         for inc in aud["incompatibilities"]:
             print(f"  INCOMPAT: {inc}")
 

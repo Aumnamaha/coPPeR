@@ -427,3 +427,309 @@ class TestAugmentMissingSkills:
         parsed = json.loads(assistant_text)
         assert "tool" in parsed or "action" in parsed
         assert isinstance(parsed.get("args", {}), dict)
+
+
+class TestGGUFV3SpecCompliance:
+    """Strict GGUF v3 binary spec + HF safetensors tests (Sub-Prompt 30)."""
+
+    VOCAB = 96
+    HIDDEN = 32
+    INTER = 64
+    LAYERS = 2
+    HEADS = 2
+    KV_HEADS = 1
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path):
+        self.tmp_dir = tmp_path
+        from src.model import CopperConfig, CopperForCausalLM
+
+        cfg = CopperConfig(
+            vocab_size=self.VOCAB,
+            hidden_size=self.HIDDEN,
+            intermediate_size=self.INTER,
+            num_hidden_layers=self.LAYERS,
+            num_attention_heads=self.HEADS,
+            num_key_value_heads=self.KV_HEADS,
+        )
+        model = CopperForCausalLM(cfg)
+        ckpt_dir = tmp_path / "tiny_spec_ckpt"
+        model.save_pretrained(ckpt_dir)
+        self.ckpt_dir = ckpt_dir
+        self.expected_params = sum(p.numel() for p in model.parameters())
+
+        # Hand-built tokenizer JSON: exactly VOCAB ids 0..95, 4 special tokens.
+        special = ["<|pad|>", "<|unk|>", "<|bos|>", "<|eos|>"]
+        vocab = {}
+        for i, name in enumerate(special):
+            vocab[name] = i
+        for i in range(self.VOCAB - len(special)):
+            vocab[f"<|btok_{i}|>"] = len(special) + i
+        tj = {
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": ["<|pad|> <|unk|>"],
+            },
+            "added_tokens": [
+                {"id": i, "content": s, "special": True} for i, s in enumerate(special)
+            ],
+        }
+        tok_path = tmp_path / "tokenizer.json"
+        with open(str(tok_path), "w", encoding="utf-8") as f:
+            json.dump(tj, f)
+        self.tokenizer_path = tok_path
+
+        self.f16_gguf = self.tmp_dir / "copper-1b-f16.gguf"
+        self.q8_gguf = self.tmp_dir / "copper-1b-q8_0.gguf"
+        self.hf_dir = self.tmp_dir / "copper-1b-hf"
+
+    def _export(self, quant: str) -> dict:
+        from scripts.export_gguf import export_gguf
+
+        return export_gguf(
+            checkpoint_dir=self.ckpt_dir,
+            tokenizer_path=self.tokenizer_path,
+            out_dir=self.tmp_dir,
+            quantize=quant,
+        )
+
+    def _parse_gguf(self, path: Path) -> dict:
+        """Minimal spec-compliant GGUF v3 parser (stdlib only)."""
+        import struct as _st
+
+        data = Path(path).read_bytes()
+        assert data[:4] == b"GGUF"
+        version, tensor_count, kv_count = _st.unpack_from("<IQQ", data, 4)
+        pos = 24
+        meta: dict = {}
+
+        def read_str(p: int) -> tuple[str, int]:
+            (n,) = _st.unpack_from("<Q", data, p)
+            return data[p + 8 : p + 8 + n].decode("utf-8"), p + 8 + n
+
+        for _ in range(kv_count):
+            key, pos = read_str(pos)
+            (vtype,) = _st.unpack_from("<I", data, pos)
+            pos += 4
+            if vtype == 8:  # STRING
+                (n,) = _st.unpack_from("<Q", data, pos)
+                meta[key] = data[pos + 8 : pos + 8 + n].decode("utf-8")
+                pos += 8 + n
+            elif vtype == 9:  # ARRAY: u32 elem type + u64 count + elems
+                (etype,) = _st.unpack_from("<I", data, pos)
+                pos += 4
+                (n,) = _st.unpack_from("<Q", data, pos)
+                pos += 8
+                items = []
+                for _i in range(n):
+                    if etype == 8:
+                        s, pos = read_str(pos)
+                        items.append(s)
+                    elif etype == 5:  # INT32
+                        (v,) = _st.unpack_from("<i", data, pos)
+                        items.append(v)
+                        pos += 4
+                    else:
+                        raise AssertionError(
+                            f"unexpected array elem type {etype} for {key}"
+                        )
+                meta[key] = items
+            elif vtype == 4:  # UINT32
+                (v,) = _st.unpack_from("<I", data, pos)
+                meta[key] = v
+                pos += 4
+            elif vtype == 10:  # UINT64
+                (v,) = _st.unpack_from("<Q", data, pos)
+                meta[key] = v
+                pos += 8
+            elif vtype == 6:  # FLOAT32
+                (v,) = _st.unpack_from("<f", data, pos)
+                meta[key] = v
+                pos += 4
+            else:
+                raise AssertionError(f"unexpected metadata vtype {vtype} for {key!r}")
+        tensors = []
+        for _ in range(tensor_count):
+            name, pos = read_str(pos)
+            (n_dims,) = _st.unpack_from("<I", data, pos)
+            pos += 4
+            dims = list(_st.unpack_from("<" + "Q" * n_dims, data, pos))
+            pos += 8 * n_dims
+            (gtype,) = _st.unpack_from("<I", data, pos)
+            pos += 4
+            (offset,) = _st.unpack_from("<Q", data, pos)
+            pos += 8
+            tensors.append(
+                {
+                    "name": name,
+                    "dims": dims,
+                    "type": gtype,
+                    "offset": offset,
+                }
+            )
+        return {
+            "version": version,
+            "tensor_count": tensor_count,
+            "kv_count": kv_count,
+            "meta": meta,
+            "tensors": tensors,
+            "infos_end": pos,
+            "size": len(data),
+        }
+
+    def test_q8_0_roundtrip_rectangular(self):
+        """Q8_0 covers ALL elements of a non-uniform [128, 64] tensor."""
+        import struct as _st
+
+        import numpy as np
+
+        from scripts.export_gguf import _quantize_q8_0
+
+        rows, cols = 128, 64  # deliberately rows != cols
+        idx = np.arange(rows * cols, dtype=np.float64).reshape(rows, cols)
+        x = (np.sin(idx / 7.0) * 3.0 + 0.25 * np.cos(idx / 11.0)).astype(np.float32)
+        qbytes = _quantize_q8_0(x)
+        assert len(qbytes) == (rows * cols // 32) * 34 == 8704
+        xhat = np.zeros(rows * cols, dtype=np.float32)
+        for b in range(rows * cols // 32):
+            (d,) = _st.unpack_from("<e", qbytes, b * 34)
+            qs = np.frombuffer(qbytes[b * 34 + 2 : (b + 1) * 34], dtype=np.int8)
+            assert qs.size == 32
+            xhat[b * 32 : (b + 1) * 32] = np.float32(d) * qs
+        assert xhat.size == 8192  # every element covered
+        assert np.isfinite(xhat).all()
+        max_err = float(np.max(np.abs(x.reshape(-1) - xhat)))
+        assert max_err < 0.02 * float(np.max(np.abs(x)))
+
+    def test_q8_0_all_zero_tensor(self):
+        """All-zero input produces zero scales/qs with no NaN/Inf."""
+        import struct as _st
+
+        import numpy as np
+
+        from scripts.export_gguf import _quantize_q8_0
+
+        qbytes = _quantize_q8_0(np.zeros(64, dtype=np.float32))
+        assert len(qbytes) == 68
+        for b in range(2):
+            (d,) = _st.unpack_from("<e", qbytes, b * 34)
+            assert d == 0.0
+            qs = np.frombuffer(qbytes[b * 34 + 2 : (b + 1) * 34], dtype=np.int8)
+            assert not qs.any()
+        xhat = np.float32(0.0) * np.frombuffer(qbytes[2:34], dtype=np.int8)
+        assert np.isfinite(xhat).all()
+
+    def test_q8_0_rejects_non_divisible_size(self):
+        """Flattened size not divisible by 32 must raise ValueError."""
+        import numpy as np
+
+        from scripts.export_gguf import _quantize_q8_0
+
+        with pytest.raises(ValueError):
+            _quantize_q8_0(np.zeros(33, dtype=np.float32))
+
+    def test_gguf_v3_f16_full_spec(self):
+        """F16 export: 24-B header, u64 counts, full vocab, type policy."""
+        self._export("f16")
+        p = self._parse_gguf(self.f16_gguf)
+        assert p["version"] == 3
+        assert p["tensor_count"] == 21
+        assert p["kv_count"] == len(p["meta"])
+        assert p["meta"]["general.architecture"] == "llama"
+        assert p["meta"]["general.name"] == "copper-1b"
+        assert p["meta"]["general.alignment"] == 32
+        assert p["meta"]["general.file_type"] == 1  # MOSTLY_F16
+        assert p["meta"]["general.parameter_count"] == self.expected_params
+        tokens = p["meta"]["tokenizer.ggml.tokens"]
+        assert isinstance(tokens, list)
+        assert len(tokens) == self.VOCAB
+        assert tokens[0] == "<|pad|>"
+        assert tokens[2] == "<|bos|>"
+        assert tokens[-1] == f"<|btok_{self.VOCAB - 5}|>"
+        ttypes = p["meta"]["tokenizer.ggml.token_type"]
+        assert len(ttypes) == self.VOCAB
+        assert ttypes[:4] == [3, 3, 3, 3]  # specials are CONTROL
+        assert all(t == 1 for t in ttypes[4:])
+        assert p["meta"]["tokenizer.ggml.bos_token_id"] == 2
+        assert p["meta"]["tokenizer.ggml.eos_token_id"] == 3
+        assert p["meta"]["tokenizer.ggml.pad_token_id"] == 0
+        assert p["meta"]["tokenizer.ggml.model"] == "gpt2"
+        breakdown: dict[int, int] = {}
+        for t in p["tensors"]:
+            assert t["type"] in {0, 1, 8}
+            breakdown[t["type"]] = breakdown.get(t["type"], 0) + 1
+        # 5 RMSNorm tensors F32, 16 remaining tensors F16
+        assert breakdown == {0: 5, 1: 16}
+        by_name = {t["name"]: t for t in p["tensors"]}
+        # GGML reversed dims: ne[0] == torch shape[-1]
+        kv_dim = self.HIDDEN // self.HEADS * self.KV_HEADS
+        assert by_name["token_embd.weight"]["dims"] == [self.HIDDEN, self.VOCAB]
+        assert by_name["blk.0.attn_k.weight"]["dims"] == [self.HIDDEN, kv_dim]
+        assert by_name["blk.0.ffn_gate.weight"]["dims"] == [self.HIDDEN, self.INTER]
+        assert by_name["blk.0.ffn_down.weight"]["dims"] == [self.INTER, self.HIDDEN]
+
+    def test_gguf_v3_q8_0_full_spec(self):
+        """Q8_0 export: embd/output F16, 196-style layer matrices Q8_0."""
+        self._export("q8_0")
+        p = self._parse_gguf(self.q8_gguf)
+        assert p["version"] == 3
+        assert p["tensor_count"] == 21
+        assert p["meta"]["general.file_type"] == 8  # MOSTLY_Q8_0
+        assert p["meta"]["general.parameter_count"] == self.expected_params
+        breakdown: dict[int, int] = {}
+        for t in p["tensors"]:
+            assert t["type"] in {0, 1, 8}
+            breakdown[t["type"]] = breakdown.get(t["type"], 0) + 1
+        # 5 norms F32, embd+output F16, 14 layer matrices Q8_0 (2 layers x 7)
+        assert breakdown == {0: 5, 1: 2, 8: 14}
+        by_name = {t["name"]: t for t in p["tensors"]}
+        assert by_name["token_embd.weight"]["type"] == 1
+        assert by_name["output.weight"]["type"] == 1
+        assert by_name["output_norm.weight"]["type"] == 0
+        assert by_name["blk.0.attn_norm.weight"]["type"] == 0
+        assert by_name["blk.1.ffn_down.weight"]["type"] == 8
+
+    def test_gguf_v3_offsets_aligned_and_file_size_exact(self):
+        """32-B aligned monotonic offsets; file size ends exactly at last pad."""
+        self._export("f16")
+        p = self._parse_gguf(self.f16_gguf)
+        data_start = ((p["infos_end"] + 31) // 32) * 32
+
+        def raw_size(t: dict) -> int:
+            numel = 1
+            for d in t["dims"]:
+                numel *= d
+            if t["type"] == 0:
+                return numel * 4
+            if t["type"] == 1:
+                return numel * 2
+            return ((numel + 31) // 32) * 34
+
+        prev_end = data_start
+        for t in p["tensors"]:
+            assert t["offset"] % 32 == 0
+            start = data_start + t["offset"]
+            assert start >= prev_end
+            end = ((start + raw_size(t) + 31) // 32) * 32
+            prev_end = end
+        assert p["size"] == prev_end
+
+    def test_hf_safetensors_export(self):
+        """model.safetensors exists, loads, exact param sum, no NaN/Inf."""
+        import torch as _torch
+        from safetensors.torch import load_file
+
+        self._export("f16")
+        st_path = self.hf_dir / "model.safetensors"
+        assert st_path.exists()
+        tensors = load_file(str(st_path), device="cpu")
+        assert "model.embed_tokens.weight" in tensors
+        assert "model.layers.0.self_attn.q_proj.weight" in tensors
+        assert "model.layers.1.mlp.down_proj.weight" in tensors
+        assert "model.norm.weight" in tensors
+        assert "lm_head.weight" in tensors
+        assert tensors["model.embed_tokens.weight"].dtype == _torch.bfloat16
+        total = sum(t.numel() for t in tensors.values())
+        assert total == self.expected_params
+        assert all(bool(_torch.isfinite(t).all()) for t in tensors.values())
