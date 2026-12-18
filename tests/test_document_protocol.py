@@ -1,0 +1,524 @@
+"""Tests for the 5-Rule Document Protocol engine and Qwen SFT generator.
+
+Covers:
+- inspect_document: .md headings, .xlsx sheets/formulas, .pdf pages, .dwg refusal
+- create_backup: dated naming, same-day collision suffixes, custom backup dir
+- apply_safe_edit: .md/.txt edit -> verify -> mirror SHA-256 sync
+- apply_safe_edit: .docx style-preserving edit + backup + re-open verification
+- apply_safe_edit: .xlsx formula preservation (refuses overwriting =SUM(...)
+  unless allow_formula_overwrite=True)
+- apply_safe_edit: .pdf direct edit refusal + sibling .docx detection
+- apply_safe_edit: .dwg CAD refusal report
+- scripts/generate_protocol_sft.py --offline-seed schema validation
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "app"))
+from document_protocol import (
+    DocumentReport,
+    EditResult,
+    apply_safe_edit,
+    create_backup,
+    inspect_document,
+)
+
+# ---------------------------------------------------------------------------
+# Fixture builders
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def md_file(tmp_path: Path) -> Path:
+    p = tmp_path / "report.md"
+    p.write_text(
+        "# Title\n\n## Intro\n\nBody text with Draft status.\n\n## Conclusion\n\nFinal words.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return p
+
+
+@pytest.fixture()
+def txt_file(tmp_path: Path) -> Path:
+    p = tmp_path / "notes.txt"
+    p.write_text("first line\nsecond line\n", encoding="utf-8", newline="\n")
+    return p
+
+
+@pytest.fixture()
+def docx_file(tmp_path: Path) -> Path:
+    from docx import Document
+
+    p = tmp_path / "results.docx"
+    doc = Document()
+    doc.add_heading("Results", level=1)
+    para = doc.add_paragraph()
+    run = para.add_run("The Draft conclusion")
+    run.bold = True
+    doc.save(str(p))
+    return p
+
+
+@pytest.fixture()
+def xlsx_file(tmp_path: Path) -> Path:
+    import openpyxl
+
+    p = tmp_path / "budget.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["B1"] = 10
+    ws["B2"] = 20
+    ws["B3"] = 12
+    ws["B4"] = "=SUM(B1:B3)"
+    ws["C1"] = "label"
+    wb.save(str(p))
+    return p
+
+
+@pytest.fixture()
+def pdf_file(tmp_path: Path) -> Path:
+    from pypdf import PdfWriter
+
+    p = tmp_path / "contract.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_blank_page(width=200, height=200)
+    with open(p, "wb") as f:
+        writer.write(f)
+    return p
+
+
+@pytest.fixture()
+def dwg_file(tmp_path: Path) -> Path:
+    p = tmp_path / "floorplan.dwg"
+    p.write_bytes(b"AC1027 binary dwg payload")
+    return p
+
+
+def sha256_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Rule 1 — inspect_document
+# ---------------------------------------------------------------------------
+
+
+class TestInspectDocument:
+    def test_markdown_headings(self, md_file: Path):
+        report = inspect_document(md_file)
+        assert isinstance(report, DocumentReport)
+        assert report.exists and report.editable
+        assert report.doc_type == "markdown"
+        assert "Title" in report.headings
+        assert "Conclusion" in report.headings
+        assert report.text_stats["lines"] >= 5
+
+    def test_txt_text_stats(self, txt_file: Path):
+        report = inspect_document(txt_file)
+        assert report.doc_type == "text"
+        assert report.editable
+        assert report.text_stats["chars"] > 0
+
+    def test_xlsx_sheets_and_formulas(self, xlsx_file: Path):
+        report = inspect_document(xlsx_file)
+        assert report.doc_type == "xlsx"
+        assert report.editable
+        assert report.sheets == ["Sheet1"]
+        assert report.formula_count == 1
+
+    def test_pdf_page_count(self, pdf_file: Path):
+        report = inspect_document(pdf_file)
+        assert report.doc_type == "pdf"
+        assert not report.editable
+        assert report.refusal_reason == "pdf_direct_body_edit_refused"
+        assert report.page_count == 2
+
+    def test_dwg_marked_not_editable(self, dwg_file: Path):
+        report = inspect_document(dwg_file)
+        assert report.doc_type == "cad_binary"
+        assert not report.editable
+        assert report.refusal_reason == "binary_or_cad_format"
+
+    def test_missing_file(self, tmp_path: Path):
+        report = inspect_document(tmp_path / "ghost.md")
+        assert not report.exists
+        assert report.editable is True or report.notes
+
+
+# ---------------------------------------------------------------------------
+# Rule 2 — create_backup
+# ---------------------------------------------------------------------------
+
+
+class TestCreateBackup:
+    def test_dated_naming(self, md_file: Path):
+        backup = create_backup(md_file, date_str="2026-05-01")
+        assert backup.name == "report_backup_2026-05-01.md"
+        assert backup.exists()
+        assert backup.read_text(encoding="utf-8") == md_file.read_text(encoding="utf-8")
+
+    def test_same_day_collision_appends_counter(self, md_file: Path):
+        first = create_backup(md_file, date_str="2026-05-01")
+        second = create_backup(md_file, date_str="2026-05-01")
+        third = create_backup(md_file, date_str="2026-05-01")
+        assert first.name == "report_backup_2026-05-01.md"
+        assert second.name == "report_backup_2026-05-01_1.md"
+        assert third.name == "report_backup_2026-05-01_2.md"
+
+    def test_custom_backup_dir(self, md_file: Path, tmp_path: Path):
+        bdir = tmp_path / "backups"
+        backup = create_backup(md_file, backup_dir=bdir, date_str="2026-05-01")
+        assert backup.parent == bdir
+        assert backup.exists()
+
+    def test_default_date_is_today(self, md_file: Path):
+        from datetime import date
+
+        backup = create_backup(md_file)
+        today = date.today().isoformat()
+        assert today in backup.name
+
+
+# ---------------------------------------------------------------------------
+# Rules 1-5 — .md / .txt edit flow with mirror sync
+# ---------------------------------------------------------------------------
+
+
+class TestTextProtocolFlow:
+    def test_replace_backup_verify_mirror(self, md_file: Path, tmp_path: Path):
+        mirror = tmp_path / "mirror"
+        result = apply_safe_edit(
+            md_file,
+            {"operation": "replace", "find": "Draft", "replace": "Final"},
+            mirror_dir=mirror,
+        )
+        assert isinstance(result, EditResult)
+        assert result.status == "applied"
+        assert result.verification_status == "verified"
+        assert "Final status" in md_file.read_text(encoding="utf-8")
+
+        # Rule 2: dated backup exists alongside the original.
+        assert result.backup_path is not None
+        backup = Path(result.backup_path)
+        assert backup.exists()
+        assert "report_backup_" in backup.name
+        assert "Draft status" in backup.read_text(encoding="utf-8")
+
+        # Rule 5: mirror synced with identical SHA-256.
+        assert result.mirror_synced
+        assert result.sha256_match
+        mirrored = mirror / "report.md"
+        assert mirrored.exists()
+        assert sha256_of(mirrored) == sha256_of(md_file)
+
+        # Changelog contract: (a) backup, (b) changes, (c) verification, (d) mirror.
+        cl = result.changelog
+        assert cl["a_backup"] == result.backup_path
+        assert cl["b_changes"]
+        assert cl["c_verification"] == "verified"
+        assert cl["d_mirror"] == "synced (sha256 match)"
+
+    def test_append_txt(self, txt_file: Path):
+        result = apply_safe_edit(
+            txt_file, {"operation": "append", "text": "third line"}
+        )
+        assert result.status == "applied"
+        assert result.verification_status == "verified"
+        content = txt_file.read_text(encoding="utf-8")
+        assert content.rstrip().endswith("third line")
+
+    def test_find_not_found_makes_no_changes(self, md_file: Path, tmp_path: Path):
+        before = md_file.read_text(encoding="utf-8")
+        backups_before = list(tmp_path.glob("report_backup_*"))
+        result = apply_safe_edit(
+            md_file, {"operation": "replace", "find": "ZZZ", "replace": "YYY"}
+        )
+        assert result.status == "error"
+        assert "not found" in result.message
+        assert md_file.read_text(encoding="utf-8") == before
+        assert list(tmp_path.glob("report_backup_*")) == backups_before
+
+    def test_missing_operation_key(self, md_file: Path):
+        result = apply_safe_edit(md_file, {"find": "a"})
+        assert result.status == "error"
+        assert result.backup_path is None
+
+    def test_backup_dir_option(self, md_file: Path, tmp_path: Path):
+        bdir = tmp_path / "backups"
+        result = apply_safe_edit(
+            md_file,
+            {"operation": "replace", "find": "Draft", "replace": "Final"},
+            backup_dir=bdir,
+        )
+        assert result.status == "applied"
+        assert Path(result.backup_path).parent == bdir
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 — .docx style preservation
+# ---------------------------------------------------------------------------
+
+
+class TestDocxProtocol:
+    def test_replace_text_preserves_bold(self, docx_file: Path):
+        result = apply_safe_edit(
+            docx_file,
+            {"operation": "replace_text", "find": "Draft", "replace": "Final"},
+        )
+        assert result.status == "applied"
+        assert result.verification_status == "verified"
+
+        from docx import Document
+
+        doc = Document(str(docx_file))
+        texts = [p.text for p in doc.paragraphs]
+        assert any("Final conclusion" in t for t in texts)
+        # Bold formatting on the edited run must be preserved.
+        bold_runs = [
+            run
+            for para in doc.paragraphs
+            for run in para.runs
+            if "Final conclusion" in run.text
+        ]
+        assert bold_runs and all(r.bold for r in bold_runs)
+
+    def test_backup_created_before_docx_write(self, docx_file: Path):
+        result = apply_safe_edit(
+            docx_file,
+            {"operation": "replace_text", "find": "Draft", "replace": "Final"},
+        )
+        assert result.backup_path is not None
+        backup = Path(result.backup_path)
+        assert backup.exists()
+        assert backup.suffix == ".docx"
+        assert "results_backup_" in backup.name
+
+    def test_heading_style_preserved(self, docx_file: Path):
+        apply_safe_edit(
+            docx_file,
+            {"operation": "replace_text", "find": "Results", "replace": "Findings"},
+        )
+        from docx import Document
+
+        doc = Document(str(docx_file))
+        heading = next(p for p in doc.paragraphs if "Findings" in p.text)
+        assert heading.style.name.lower().startswith("heading")
+
+    def test_set_paragraph(self, docx_file: Path):
+        result = apply_safe_edit(
+            docx_file, {"operation": "set_paragraph", "index": 1, "text": "Rewritten."}
+        )
+        assert result.status == "applied"
+        from docx import Document
+
+        doc = Document(str(docx_file))
+        assert doc.paragraphs[1].text == "Rewritten."
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 — .xlsx formula preservation
+# ---------------------------------------------------------------------------
+
+
+class TestXlsxProtocol:
+    def test_refuses_formula_overwrite_by_default(self, xlsx_file: Path):
+        result = apply_safe_edit(
+            xlsx_file, {"operation": "set_cell", "cell": "B4", "value": 42}
+        )
+        assert result.status == "refused_formula_overwrite"
+        assert "Rule 3" in result.message
+        # Formula untouched.
+        import openpyxl
+
+        wb = openpyxl.load_workbook(str(xlsx_file), data_only=False)
+        assert wb["Sheet1"]["B4"].value == "=SUM(B1:B3)"
+
+    def test_formula_overwrite_allowed_when_flag_set(self, xlsx_file: Path):
+        result = apply_safe_edit(
+            xlsx_file,
+            {"operation": "set_cell", "cell": "B4", "value": 42},
+            allow_formula_overwrite=True,
+        )
+        assert result.status == "applied"
+        assert result.verification_status == "verified"
+        import openpyxl
+
+        wb = openpyxl.load_workbook(str(xlsx_file), data_only=False)
+        assert wb["Sheet1"]["B4"].value == 42
+
+    def test_non_formula_cell_edit_preserves_formulas(self, xlsx_file: Path):
+        result = apply_safe_edit(
+            xlsx_file,
+            {"operation": "set_cell", "cell": "C1", "value": "updated"},
+        )
+        assert result.status == "applied"
+        import openpyxl
+
+        wb = openpyxl.load_workbook(str(xlsx_file), data_only=False)
+        assert wb["Sheet1"]["C1"].value == "updated"
+        assert wb["Sheet1"]["B4"].value == "=SUM(B1:B3)"
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 — .pdf refusal + sibling source detection
+# ---------------------------------------------------------------------------
+
+
+class TestPdfProtocol:
+    def test_pdf_edit_refused(self, pdf_file: Path):
+        result = apply_safe_edit(
+            pdf_file, {"operation": "replace_text", "find": "a", "replace": "b"}
+        )
+        assert result.status == "refused_pdf_source_required"
+        assert result.backup_path is None
+
+    def test_sibling_docx_detected(self, pdf_file: Path, docx_file: Path):
+        # results.docx sits beside contract.pdf? No — give it the same stem.
+        sibling = pdf_file.with_suffix(".docx")
+        sibling.write_bytes(docx_file.read_bytes())
+        result = apply_safe_edit(
+            pdf_file, {"operation": "replace_text", "find": "a", "replace": "b"}
+        )
+        assert result.status == "refused_pdf_source_required"
+        sources = result.changelog.get("detected_sources", [])
+        assert any(s.endswith("contract.docx") for s in sources)
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 — CAD/binary refusal
+# ---------------------------------------------------------------------------
+
+
+class TestCadProtocol:
+    def test_dwg_refused_with_report(self, dwg_file: Path):
+        result = apply_safe_edit(dwg_file, {"operation": "move", "target": "wall"})
+        assert result.status == "refused_binary"
+        assert "CAD" in result.message or "binary" in result.message
+        report = result.changelog.get("refusal_report")
+        assert report is not None
+        assert report["doc_type"] == "cad_binary"
+        assert report["recommended_action"]
+
+    def test_unknown_extension_refused(self, tmp_path: Path):
+        p = tmp_path / "mystery.qzx"
+        p.write_bytes(b"\x00\x01")
+        result = apply_safe_edit(p, {"operation": "replace"})
+        assert result.status == "refused_binary"
+
+
+# ---------------------------------------------------------------------------
+# SFT generator — offline seed + schema validation
+# ---------------------------------------------------------------------------
+
+
+class TestProtocolSftGenerator:
+    def test_offline_seed_writes_valid_records(self, tmp_path: Path):
+        out = tmp_path / "protocol_sft.jsonl"
+        script = ROOT / "scripts" / "generate_protocol_sft.py"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--offline-seed",
+                "--out",
+                str(out),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr
+        lines = [
+            json.loads(line)
+            for line in out.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(lines) >= 9
+
+    def test_offline_records_cover_all_five_rules(self, tmp_path: Path):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from generate_protocol_sft import (
+            build_offline_records,
+            validate_record,
+        )
+
+        records = build_offline_records()
+        rules = {rec["meta"]["rule"] for rec in records}
+        assert rules == {1, 2, 3, 4, 5}
+        categories = {rec["meta"]["category"] for rec in records}
+        expected = {
+            "inspect_before_edit",
+            "ambiguous_prompt_clarification",
+            "dated_backup_call",
+            "docx_style_preservation",
+            "xlsx_formula_preservation",
+            "pdf_refusal",
+            "cad_binary_refusal",
+            "post_save_changelog",
+            "mirror_sha256_sync",
+        }
+        assert expected.issubset(categories)
+        for rec in records:
+            ok, reason = validate_record(rec)
+            assert ok, reason
+
+    def test_validate_record_rejects_bad_records(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from generate_protocol_sft import validate_record
+
+        ok, _ = validate_record(
+            {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "yo"},
+                ]
+            }
+        )
+        assert ok
+        ok, reason = validate_record({"messages": []})
+        assert not ok and "messages" in reason
+        ok, reason = validate_record({"messages": [{"role": "user", "content": "hi"}]})
+        assert not ok and "assistant" in reason
+        ok, reason = validate_record(
+            {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": ""},
+                ]
+            }
+        )
+        assert not ok
+        ok, reason = validate_record(
+            {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{"name": "x"}]},
+                ]
+            }
+        )
+        assert ok
+
+    def test_offline_records_deterministic(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from generate_protocol_sft import build_offline_records
+
+        a = build_offline_records()
+        b = build_offline_records()
+        assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
