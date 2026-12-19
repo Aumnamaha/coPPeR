@@ -520,5 +520,139 @@ class TestProtocolSftGenerator:
         assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+# ---------------------------------------------------------------------------
+# Sub-Prompt 33 — multi-turn scan-confirm-edit SFT generation
+# ---------------------------------------------------------------------------
+
+
+class TestMultiTurnProtocolSft:
+    """Multi-turn scan-confirm-edit, cancel/refusal and label-unmasking tests."""
+
+    @staticmethod
+    def _build(count: int = 30, seed: int = 7):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from generate_protocol_sft import build_multi_turn_records
+
+        return build_multi_turn_records(count, seed)
+
+    def test_confirm_edit_records_shape(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from generate_protocol_sft import validate_multi_turn_record
+
+        recs = self._build()
+        conf = [r for r in recs if r["meta"]["task"] == "scan_confirm_edit"]
+        assert len(conf) >= 12
+        for r in conf:
+            ok, reason = validate_multi_turn_record(r)
+            assert ok, reason
+            msgs = r["messages"]
+            assert [m["role"] for m in msgs] == [
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+            ]
+            first_a = msgs[2]["content"]
+            assert "Shall I proceed" in first_a
+            assert (
+                msgs[3]["content"]
+                .lower()
+                .startswith(("ok", "yes", "yeah", "proceed", "go ahead"))
+            )
+            final = msgs[4]["content"]
+            assert "_backup_2026-" in final
+            assert "SHA-256" in final
+            for rule in ("Rule 2", "Rule 3", "Rule 4", "Rule 5"):
+                assert rule in final
+
+    def test_document_placed_before_instruction(self):
+        recs = self._build(20, seed=11)
+        for r in recs:
+            content = r["messages"][1]["content"]
+            doc_name = r["meta"]["document"]
+            paras = content.split("\n\n")
+            assert len(paras) >= 2
+            # The document block (opening with the file marker) must be the
+            # FIRST paragraph; the user instruction comes after it.
+            assert paras[0].startswith(f"--- {doc_name}")
+            assert not paras[-1].startswith("---")
+
+    def test_cancel_branch_confirms_no_writes(self):
+        recs = self._build()
+        cancels = [r for r in recs if r["meta"]["task"] == "cancel_after_confirm"]
+        assert cancels
+        for r in cancels:
+            msgs = r["messages"]
+            assert "Shall I proceed" in msgs[2]["content"]
+            assert (
+                msgs[3]["content"].lower().startswith(("no", "do not", "stop", "leave"))
+            )
+            assert "No changes were written" in msgs[4]["content"]
+            assert r["meta"]["multi_turn"] is True
+
+    def test_formula_override_flow(self):
+        recs = self._build()
+        formulas = [r for r in recs if r["meta"]["task"] == "formula_override_confirm"]
+        assert formulas
+        for r in formulas:
+            msgs = r["messages"]
+            assert (
+                "shall i proceed with the formula override"
+                in msgs[2]["content"].lower()
+            )
+            assert msgs[3]["content"].lower().startswith("yes")
+            assert "_backup_2026-" in msgs[4]["content"]
+
+    def test_refusal_records_single_turn(self):
+        recs = self._build(40)
+        refusals = [
+            r
+            for r in recs
+            if r["meta"]["task"] in {"cad_refusal", "pdf_source_required"}
+        ]
+        assert len(refusals) >= 4
+        tasks = {r["meta"]["task"] for r in refusals}
+        assert "cad_refusal" in tasks and "pdf_source_required" in tasks
+        for r in refusals:
+            assert r["meta"]["multi_turn"] is False
+            assistants = [m for m in r["messages"] if m["role"] == "assistant"]
+            assert len(assistants) == 1
+            assert "inspect" in assistants[0]["content"].lower()
+
+    def test_unique_and_deterministic(self):
+        a = self._build(60, seed=42)
+        b = self._build(60, seed=42)
+        assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+        keys = {json.dumps(r, sort_keys=True) for r in a}
+        assert len(keys) == 60
+
+    def test_multi_turn_sft_label_unmasking(self):
+        prod = ROOT / "data" / "tokenizer" / "copper_tokenizer.json"
+        if not prod.exists():
+            pytest.skip("Production tokenizer not yet trained")
+        sys.path.insert(0, str(ROOT / "src"))
+        from tokenizer_wrapper import load_tokenizer
+
+        tok = load_tokenizer(str(prod))
+        recs = self._build(10, seed=3)
+        multi = [r for r in recs if r["meta"]["multi_turn"]]
+        assert multi
+        for r in multi:
+            ids, labels = tok.encode_sft_example(r["messages"], max_seq_len=2048)
+            assert len(ids) == len(labels)
+            assert any(l != -100 for l in labels)
+            # Count contiguous unmasked runs: each assistant turn separated
+            # by masked user turns must form its own run (>= 2 assistant
+            # turns -> >= 2 distinct unmasked spans).
+            runs = 0
+            prev = -100
+            for label in labels:
+                if label != -100 and prev == -100:
+                    runs += 1
+                prev = label
+            assert runs >= 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

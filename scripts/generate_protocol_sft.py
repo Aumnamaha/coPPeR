@@ -1,27 +1,54 @@
 #!/usr/bin/env python3
 r"""Generate 5-Rule Document Protocol SFT records for coPPeR-1B distillation.
 
-Distills the 5-Rule Document Review & Editing Protocol from a local Qwen
-teacher (OpenAI-compatible endpoint, default LM Studio at
-``http://192.168.56.1:1234/v1``) into coPPeR SFT JSONL records.
+Distills the 5-Rule Document Review & Editing Protocol into coPPeR SFT
+JSONL records, either from a local Qwen teacher (OpenAI-compatible endpoint,
+default LM Studio at ``http://192.168.56.1:1234/v1``) or from a parameterized
+deterministic multi-domain template generator.
 
 Modes:
   --offline-seed   Deterministic template-based generation (no server needed).
+                   Emits the 9 original single-turn protocol seeds plus
+                   multi-turn scan-confirm-edit records up to --count.
                    Used by unit tests and offline CI.
-  (default)        Query the teacher endpoint at --endpoint for each protocol
-                   scenario, then validate + write every record.
+  (default)        Live teacher mode: queries --endpoint for the first
+                   assistant turn of each multi-turn scan-confirm-edit
+                   scenario (every validated record is flushed to disk
+                   immediately so partial progress is never lost), then
+                   deterministically tops up from the template generator
+                   until --count unique validated records exist.
+
+Multi-turn protocol shape (target user behaviour):
+  Turn 1 user      document body FIRST, then the edit/bug-scan instruction
+                   (document-before-instruction keeps left-truncation from
+                   ever clipping the instruction).
+  Turn 1 assistant inspects (Rule 1), lists every problem with the exact
+                   proposed change, then asks: "These are the problems found
+                   in the document. Shall I proceed with cleanup and editing?"
+  Turn 2 user      confirms ("OK proceed" / ...), declines ("No, cancel"),
+                   or explicitly authorises a formula override.
+  Turn 2 assistant applies the edits and emits the verification changelog:
+                   (a) dated backup filename (Rule 2), (b) exact changes with
+                   structure/styles/formulas preserved (Rule 3),
+                   (c) post-save re-open verification (Rule 4),
+                   (d) mirror SHA-256 sync status (Rule 5); or, on decline,
+                   confirms that zero changes were written.
+  Refusals (.dwg/.dxf/.rvt binary CAD, .pdf source-required) are single
+  assistant turns carrying a native-app change report.
 
 Output schema (matches scripts/pack_dataset.py expectations):
   {"messages": [{"role": "system"|"user"|"assistant", "content": str}, ...],
-   "meta": {...}}
-Assistant messages may instead carry "tool_calls" instead of "content".
+   "meta": {"task": str, "multi_turn": bool, "confirm_before_edit": bool, ...}}
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import random
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -31,6 +58,9 @@ DEFAULT_ENDPOINT = "http://192.168.56.1:1234/v1"
 DEFAULT_MODEL = "qwen-35b"
 DEFAULT_OUT = "data/sft/protocol_sft_qwen.jsonl"
 DEFAULT_TIMEOUT = 120.0
+DEFAULT_COUNT = 160
+DEFAULT_SEED = 42
+DEFAULT_TEACHER_BUDGET = 180.0
 
 SYSTEM_PROMPT = (
     "You are coPPeR, a local document workspace assistant. You strictly follow "
@@ -287,6 +317,51 @@ def validate_record(record: Any) -> tuple[bool, str]:
     return True, "ok"
 
 
+MULTI_TURN_TASKS = {
+    "scan_confirm_edit",
+    "cancel_after_confirm",
+    "formula_override_confirm",
+}
+REFUSAL_TASKS = {"cad_refusal", "pdf_source_required"}
+
+
+def validate_multi_turn_record(record: Any) -> tuple[bool, str]:
+    """Strict validation for multi-turn protocol records.
+
+    Extends :func:`validate_record` with the Sub-Prompt 33 contract:
+    ``meta`` must carry a ``task`` string and a ``multi_turn`` boolean;
+    confirm/cancel/formula workflows need >= 2 assistant turns while direct
+    refusal workflows need >= 1; every assistant turn must carry non-empty
+    string content.
+    """
+    ok, reason = validate_record(record)
+    if not ok:
+        return False, reason
+    meta = record.get("meta")
+    if not isinstance(meta, dict):
+        return False, "missing meta dict"
+    task = meta.get("task")
+    if not isinstance(task, str) or not task:
+        return False, "meta.task missing or empty"
+    if not isinstance(meta.get("multi_turn"), bool):
+        return False, "meta.multi_turn must be a boolean"
+    messages = record["messages"]
+    assistants = [m for m in messages if m.get("role") == "assistant"]
+    if task in MULTI_TURN_TASKS:
+        if len(assistants) < 2:
+            return False, f"task {task!r} requires >= 2 assistant turns"
+    elif task in REFUSAL_TASKS:
+        if len(assistants) < 1:
+            return False, f"task {task!r} requires >= 1 assistant turn"
+    else:
+        return False, f"unknown task {task!r}"
+    for m in assistants:
+        content = m.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return False, "assistant turn has empty content"
+    return True, "ok"
+
+
 # ---------------------------------------------------------------------------
 # Teacher endpoint client
 # ---------------------------------------------------------------------------
@@ -374,13 +449,549 @@ def build_teacher_records(
 
 
 # ---------------------------------------------------------------------------
+# Multi-turn scan-confirm-edit generator (deterministic parameterized templates)
+# ---------------------------------------------------------------------------
+
+CONFIRM_ASK_PHRASE = (
+    "These are the problems found in the document. "
+    "Shall I proceed with cleanup and editing?"
+)
+
+TEACHER_DIRECTIVE = (
+    "Respond strictly as coPPeR in a single assistant message: list every "
+    "problem you find in the document above with the exact proposed fix for "
+    'each one, then end with exactly this sentence: "' + CONFIRM_ASK_PHRASE + '"'
+)
+
+# (misspelling, correction, sentence containing the misspelling)
+TYPO_CASES: list[tuple[str, str, str]] = [
+    ("recieve", "receive", "The client will recieve the invoice monthly."),
+    (
+        "managment",
+        "management",
+        "Project managment approval is still pending.",
+    ),
+    (
+        "seperate",
+        "separate",
+        "Keep the audit log seperate from production data.",
+    ),
+    ("adress", "address", "Update the billing adress before the next payment."),
+    (
+        "occured",
+        "occurred",
+        "An export error occured during the nightly run.",
+    ),
+    ("reciept", "receipt", "Attach the payment reciept to the support ticket."),
+    (
+        "neccessary",
+        "necessary",
+        "It is neccessary to sign before dispatch.",
+    ),
+    (
+        "beaurocracy",
+        "bureaucracy",
+        "Vendor onboarding beaurocracy delayed signing.",
+    ),
+    ("teh", "the", "The teh appendix was missing from the packet."),
+    ("formar", "farmer", "The formar planted rice in the north field."),
+]
+
+# (wrong expression, corrected expression)
+ARITH_BUGS: list[tuple[str, str]] = [
+    ("500-125=475", "500-125=375"),
+    ("10+20=40", "10+20=30"),
+    ("120*3=390", "120*3=360"),
+    ("24*6=124", "24*6=144"),
+    ("80/4=22", "80/4=20"),
+    ("15% of 200 is 45", "15% of 200 is 30"),
+]
+
+CLIENTS = [
+    "Rao Traders",
+    "BlueSky Logistics",
+    "Meridian Foods",
+    "Kaveri Textiles",
+    "Orbit Analytics",
+    "Sundar Estates",
+]
+
+MIRROR_DIRS = [r"D:\Backups\coPPeR", r"E:\Mirror\coPPeR", r"F:\Docs\Mirror"]
+
+CONFIRM_REPLIES = [
+    "OK proceed",
+    "Yes proceed",
+    "Go ahead and apply all fixes",
+    "Yeah, apply them all",
+    "Yes, go ahead with the cleanup",
+]
+
+CANCEL_REPLIES = [
+    "No, cancel",
+    "Do not modify the file",
+    "Leave it untouched for now",
+    "No, cancel - I will fix it manually",
+    "Stop, do not edit anything",
+]
+
+FORMULA_OVERRIDE_REPLY = "Yes, overwrite the formula as requested"
+
+INSTRUCTION_TEMPLATES = [
+    "hey , please replace {a} with {b} in the whole document and also look for any bugs",
+    "please review this document, fix the typos and double-check the arithmetic for me",
+    "scan this file for bugs, formatting issues and wrong totals, then tell me what you found",
+    "can you clean up this document? fix spelling mistakes and any calculation errors you notice",
+]
+
+# (stem, extension, document title, family-specific extra line)
+TEXT_FAMILIES = [
+    (
+        "invoice",
+        ".md",
+        "INVOICE",
+        "Payment terms: net-30; late fees apply after the due date.",
+    ),
+    (
+        "meeting_notes",
+        ".txt",
+        "MEETING NOTES",
+        "Action items are due before the next review cycle.",
+    ),
+    (
+        "policy_manual",
+        ".md",
+        "POLICY BRIEF",
+        "This policy overrides any older departmental guidance.",
+    ),
+    (
+        "client_roster",
+        ".csv",
+        "CLIENT ROSTER",
+        "id,name,department\n101,Ravi Kumar,Ops\n102,Meera Sharma,Finance",
+    ),
+    (
+        "project_plan",
+        ".docx",
+        "PROJECT PLAN",
+        "Phase 2 kickoff depends on vendor sign-off.",
+    ),
+    ("lab_report", ".md", "LAB REPORT", "Instrument calibration verified at 09:00."),
+]
+
+XLSX_FORMULAS = ["=SUM(B1:B3)", "=B1+B2+B3", "=AVERAGE(B1:B3)", "=B1*B2"]
+XLSX_VALUES = [125, 999, 42, 750]
+
+CAD_CASES = [
+    ("floorplan", ".dwg", "AutoCAD"),
+    ("site_plan", ".dxf", "any CAD editor"),
+    ("structure_model", ".rvt", "Revit"),
+]
+
+PDF_SIBLINGS = [".docx", ".xlsx", ".docx"]
+
+
+def _record_key(record: dict[str, Any]) -> str:
+    """Stable content hash used for duplicate detection."""
+    blob = json.dumps(record, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _backup_name(fname: str, date: str) -> str:
+    """Rule 2 dated backup name: <stem>_backup_<YYYY-MM-DD><ext>."""
+    path = Path(fname)
+    return f"{path.stem}_backup_{date}{path.suffix}"
+
+
+def _sha256_short(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _date_for(i: int) -> str:
+    return f"2026-{(i % 12) + 1:02d}-{(i % 27) + 1:02d}"
+
+
+def _text_document(
+    fname: str,
+    title: str,
+    extra: str,
+    typo_case: tuple[str, str, str],
+    arith: tuple[str, str],
+    client: str,
+    date: str,
+    idx: int,
+) -> tuple[str, list[str], list[str]]:
+    """Build a text-family document with a known typo and arithmetic bug."""
+    wrong_word, right_word, typo_sentence = typo_case
+    wrong_expr, right_expr = arith
+    doc = (
+        f"--- {fname} ---\n"
+        f"# {title} #{2000 + idx}\n"
+        f"Owner: {client}\n"
+        f"Date: {date}\n"
+        f"{typo_sentence}\n"
+        f"Budget check: {wrong_expr}.\n"
+        f"{extra}\n"
+        f"Reference: DOC-{2000 + idx}-{idx % 97:02d}\n"
+    )
+    issues = [
+        f'Typo: "{wrong_word}" should be "{right_word}".',
+        f'Arithmetic error: "{wrong_expr}" should be "{right_expr}".',
+    ]
+    changes = [
+        f'replaced "{wrong_word}" with "{right_word}"',
+        f'corrected "{wrong_expr}" to "{right_expr}"',
+    ]
+    return doc, issues, changes
+
+
+def _confirm_changelog(
+    fname: str, date: str, changes: list[str], doc_text: str, idx: int
+) -> str:
+    backup = _backup_name(fname, date)
+    mirror = MIRROR_DIRS[idx % len(MIRROR_DIRS)]
+    sha = _sha256_short(doc_text)
+    return (
+        f"Done. All approved changes were applied to {fname}.\n\n"
+        "Verification changelog:\n"
+        f"(a) Backup created before editing: {backup} (Rule 2).\n"
+        f"(b) Changes: {'; '.join(changes)}. Original structure, styles, "
+        "tables and formulas preserved (Rule 3).\n"
+        f"(c) Verification: re-opened {fname} after save; every edit is "
+        "present and the file is intact and readable (Rule 4).\n"
+        f"(d) Mirror sync: copied to {mirror}\\{fname}; SHA-256 matches "
+        f"source ({sha}) (Rule 5)."
+    )
+
+
+def _make_record(
+    i: int, seed: int, *, first_assistant: str | None = None
+) -> dict[str, Any]:
+    """Deterministically build one multi-turn protocol record for index *i*."""
+    rng = random.Random(seed * 100003 + i)
+    slot = i % 10
+    date = _date_for(i)
+
+    if slot in (6, 7):
+        # ---- cancel branch: confirm asked, user declines ----
+        typo_case = TYPO_CASES[(i // 6) % len(TYPO_CASES)]
+        arith = ARITH_BUGS[(i // 7) % len(ARITH_BUGS)]
+        client = CLIENTS[(i * 3 + 1) % len(CLIENTS)]
+        stem, ext, title, extra = TEXT_FAMILIES[i % len(TEXT_FAMILIES)]
+        fname = f"{stem}_{2000 + i}{ext}"
+        doc, issues, _ = _text_document(
+            fname, title, extra, typo_case, arith, client, date, i
+        )
+        instruction = rng.choice(INSTRUCTION_TEMPLATES).format(
+            a=typo_case[0], b=typo_case[1]
+        )
+        issue_lines = "\n".join(f"{n}. {it}" for n, it in enumerate(issues, 1))
+        first = (
+            f"I inspected {fname} before touching anything (Rule 1: read "
+            f"before editing).\n\nProblems found:\n{issue_lines}\n\n"
+            f"{CONFIRM_ASK_PHRASE}"
+        )
+        cancel_reply = CANCEL_REPLIES[i % len(CANCEL_REPLIES)]
+        final = (
+            f"Understood. No changes were written. {fname} remains exactly as "
+            "it was: no backup was needed and no edits were applied. Tell me "
+            "if you want me to proceed later."
+        )
+        return {
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"{doc}\n\n{instruction}"},
+                {"role": "assistant", "content": first},
+                {"role": "user", "content": cancel_reply},
+                {"role": "assistant", "content": final},
+            ],
+            "meta": {
+                "source": "template",
+                "task": "cancel_after_confirm",
+                "category": "multiturn_cancel",
+                "rule": 1,
+                "multi_turn": True,
+                "confirm_before_edit": True,
+                "document": fname,
+                "seed": seed,
+                "index": i,
+            },
+        }
+
+    if slot == 8:
+        # ---- .xlsx formula protection with explicit override ----
+        formula = XLSX_FORMULAS[i % len(XLSX_FORMULAS)]
+        value = XLSX_VALUES[i % len(XLSX_VALUES)]
+        client = CLIENTS[(i * 5 + 2) % len(CLIENTS)]
+        fname = f"budget_{2000 + i}.xlsx"
+        doc = (
+            f"--- {fname} (Sheet1 dump) ---\n"
+            "A1: Item            B1: 40\n"
+            "A2: Item            B2: 60\n"
+            "A3: Item            B3: 20\n"
+            f"A4: Total           B4: {formula}\n"
+            f"Prepared for {client} on {date}; the neccessary sign-off is "
+            "still missing.\n"
+        )
+        instruction = (
+            f"Overwrite cell B4 in {fname} with the value {value}. "
+            f"B4 currently contains {formula}."
+        )
+        first = (
+            f"I inspected {fname} (Rule 1: read before editing). Cell B4 "
+            f"currently holds the live formula {formula}.\n\n"
+            "Rule 3 refuses to overwrite a live formula with a hardcoded "
+            "value unless you explicitly confirm the override.\n\n"
+            "Options:\n"
+            "- Keep the formula (no change).\n"
+            f"- Replace B4 with the constant {value} (the formula is lost; "
+            "a dated backup is still created first).\n\n"
+            "If you want the constant, shall I proceed with the formula "
+            "override?"
+        )
+        backup = _backup_name(fname, date)
+        mirror = MIRROR_DIRS[i % len(MIRROR_DIRS)]
+        sha = _sha256_short(doc)
+        final = (
+            f"Done. B4 in {fname} now holds the constant {value}, exactly as "
+            "you authorised.\n\nVerification changelog:\n"
+            f"(a) Backup created before editing: {backup} (Rule 2).\n"
+            f"(b) Change applied: B4 formula {formula} replaced with "
+            f"constant {value}; all other cells, sheets and formulas "
+            "preserved (Rule 3).\n"
+            f"(c) Verification: re-opened {fname}; B4 reads {value} and the "
+            "remaining formulas are intact (Rule 4).\n"
+            f"(d) Mirror sync: copied to {mirror}\\{fname}; SHA-256 matches "
+            f"source ({sha}) (Rule 5)."
+        )
+        return {
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"{doc}\n\n{instruction}"},
+                {"role": "assistant", "content": first},
+                {"role": "user", "content": FORMULA_OVERRIDE_REPLY},
+                {"role": "assistant", "content": final},
+            ],
+            "meta": {
+                "source": "template",
+                "task": "formula_override_confirm",
+                "category": "multiturn_formula_override",
+                "rule": 3,
+                "multi_turn": True,
+                "confirm_before_edit": True,
+                "document": fname,
+                "seed": seed,
+                "index": i,
+            },
+        }
+
+    if slot == 9:
+        # ---- direct refusals: binary CAD or PDF source-required ----
+        # (slot 9 means i is always odd, so alternate on i // 10 instead)
+        if (i // 10) % 2 == 0:
+            stem, ext, tool = CAD_CASES[(i // 2) % len(CAD_CASES)]
+            fname = f"{stem}_{2000 + i}{ext}"
+            doc = (
+                f"--- {fname} ---\n"
+                f"[binary CAD payload, {400000 + i * 137} bytes, not "
+                "human-readable]"
+            )
+            instruction = (
+                "hey , please review this file, move the north wall two "
+                "meters to the left and fix any bugs you find"
+            )
+            first = (
+                f"I inspected {fname}. It is a binary CAD ({ext}) file, so I "
+                "cannot edit it directly (Rule 3: binary formats are never "
+                "modified in place).\n\n"
+                "Change report for your native CAD application:\n"
+                "- Requested change: move the north wall two meters left.\n"
+                f"- Recommended tool: {tool}.\n"
+                "- coPPeR action: none - the file was not modified.\n\n"
+                "If you export a .dxf or a coordinate spreadsheet, I can "
+                "review it and propose exact edits."
+            )
+            task, category = "cad_refusal", "refusal_cad"
+        else:
+            fname = f"contract_{2000 + i}.pdf"
+            sibling_ext = PDF_SIBLINGS[(i // 2) % len(PDF_SIBLINGS)]
+            sibling = f"contract_{2000 + i}{sibling_ext}"
+            doc = (
+                f"--- {fname} ---\n"
+                f"[PDF export artifact, {2 + i % 6} pages; body text is not "
+                "directly editable]"
+            )
+            instruction = (
+                "please update the liability clause in this document and "
+                "check for any other bugs"
+            )
+            first = (
+                f"I inspected {fname}. Direct PDF body-text editing is "
+                "refused (Rule 3): a PDF is an export artifact, not an "
+                "editable source.\n\n"
+                f"I found a sibling source document: {sibling} in the same "
+                "folder. I can apply the liability-clause change there and "
+                "you can re-export the PDF.\n\n"
+                f"Shall I proceed with editing {sibling} instead?"
+            )
+            task, category = "pdf_source_required", "refusal_pdf"
+        return {
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"{doc}\n\n{instruction}"},
+                {"role": "assistant", "content": first},
+            ],
+            "meta": {
+                "source": "template",
+                "task": task,
+                "category": category,
+                "rule": 3,
+                "multi_turn": False,
+                "confirm_before_edit": False,
+                "document": fname,
+                "seed": seed,
+                "index": i,
+            },
+        }
+
+    # ---- confirm-and-edit branch (slots 0-5) ----
+    typo_case = TYPO_CASES[(i // 6) % len(TYPO_CASES)]
+    arith = ARITH_BUGS[(i // 7) % len(ARITH_BUGS)]
+    client = CLIENTS[(i * 3 + 1) % len(CLIENTS)]
+    stem, ext, title, extra = TEXT_FAMILIES[i % len(TEXT_FAMILIES)]
+    fname = f"{stem}_{2000 + i}{ext}"
+    doc, issues, changes = _text_document(
+        fname, title, extra, typo_case, arith, client, date, i
+    )
+    instruction = rng.choice(INSTRUCTION_TEMPLATES).format(
+        a=typo_case[0], b=typo_case[1]
+    )
+    issue_lines = "\n".join(f"{n}. {it}" for n, it in enumerate(issues, 1))
+    change_lines = "\n".join(f"- {c}" for c in changes)
+    if first_assistant is None:
+        first = (
+            f"I inspected {fname} before touching anything (Rule 1: read "
+            f"before editing).\n\nProblems found:\n{issue_lines}\n\n"
+            f"Proposed changes:\n{change_lines}\n\n{CONFIRM_ASK_PHRASE}"
+        )
+    else:
+        first = first_assistant
+    confirm_reply = CONFIRM_REPLIES[i % len(CONFIRM_REPLIES)]
+    final = _confirm_changelog(fname, date, changes, doc, i)
+    return {
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"{doc}\n\n{instruction}"},
+            {"role": "assistant", "content": first},
+            {"role": "user", "content": confirm_reply},
+            {"role": "assistant", "content": final},
+        ],
+        "meta": {
+            "source": "template",
+            "task": "scan_confirm_edit",
+            "category": "multiturn_scan_confirm_edit",
+            "rule": 1,
+            "multi_turn": True,
+            "confirm_before_edit": True,
+            "document": fname,
+            "seed": seed,
+            "index": i,
+        },
+    }
+
+
+def build_multi_turn_records(
+    count: int,
+    seed: int = DEFAULT_SEED,
+    *,
+    exclude: set[str] | None = None,
+    start: int = 0,
+) -> list[dict[str, Any]]:
+    """Deterministically build up to *count* unique multi-turn protocol records.
+
+    Args:
+        count: Maximum number of records to build.
+        seed: Deterministic seed for per-record RNG choices.
+        exclude: Optional set of already-seen record keys to skip.
+        start: First scenario index (used to continue after teacher records).
+
+    Returns:
+        List of validated-shape multi-turn protocol records (no duplicates).
+    """
+    excluded = set(exclude or ())
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set(excluded)
+    i = start
+    guard = 0
+    max_tries = max(count, 1) * 20 + 100
+    while len(records) < count and guard < max_tries:
+        guard += 1
+        rec = _make_record(i, seed)
+        i += 1
+        key = _record_key(rec)
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(rec)
+    return records
+
+
+def iter_teacher_records(
+    endpoint: str,
+    model: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    budget: float = DEFAULT_TEACHER_BUDGET,
+    seed: int = DEFAULT_SEED,
+    used_indices: list[int] | None = None,
+):
+    """Yield (index, record) teacher-distilled multi-turn records in budget.
+
+    Best effort: stops when the wall-clock *budget* expires or the endpoint
+    becomes unreachable; the caller tops up with deterministic templates so
+    the target count is always reached.
+    """
+    deadline = time.monotonic() + budget
+    idx = 0
+    while time.monotonic() < deadline:
+        base = _make_record(idx, seed)
+        idx += 1
+        if base["meta"]["task"] != "scan_confirm_edit":
+            continue
+        user_content = base["messages"][1]["content"]
+        prompt = f"{user_content}\n\n{TEACHER_DIRECTIVE}"
+        try:
+            content = call_teacher(endpoint, model, prompt, timeout=timeout)
+        except (urllib.error.URLError, OSError) as exc:
+            print(
+                f"[WARN] Teacher endpoint unreachable ({exc}); "
+                "stopping teacher phase."
+            )
+            return
+        except (KeyError, ValueError) as exc:
+            print(f"[WARN] Bad teacher response ({exc}); skipping record.")
+            continue
+        if not content or not content.strip():
+            continue
+        rec = _make_record(idx - 1, seed, first_assistant=content)
+        rec["meta"]["source"] = "qwen_teacher"
+        rec["meta"]["endpoint"] = endpoint
+        rec["meta"]["model"] = model
+        if used_indices is not None:
+            used_indices.append(idx - 1)
+        yield idx - 1, rec
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 5-Rule Document Protocol SFT records (Qwen teacher distillation)."
+        description=(
+            "Generate 5-Rule Document Protocol SFT records "
+            "(Qwen teacher distillation + deterministic multi-turn top-up)."
+        )
     )
     parser.add_argument(
         "--endpoint",
@@ -393,6 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out",
+        "--output",
+        dest="out",
         type=str,
         default=DEFAULT_OUT,
         help="Output JSONL path (default: %(default)s)",
@@ -411,43 +1024,116 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TIMEOUT,
         help="Teacher request timeout (s)",
     )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=DEFAULT_COUNT,
+        help="Target number of records to write (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Deterministic seed for template variation (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--teacher-budget",
+        type=float,
+        default=DEFAULT_TEACHER_BUDGET,
+        help="Max wall-clock seconds spent querying the teacher (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
-
-    if args.offline_seed:
-        print("[coPPeR] Offline-seed mode: using deterministic protocol templates.")
-        records = build_offline_records()
-    else:
-        print(f"[coPPeR] Teacher mode: {args.endpoint} (model={args.model})")
-        try:
-            records = build_teacher_records(
-                args.endpoint, args.model, timeout=args.timeout
-            )
-        except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
-            print(f"[FAIL] Teacher endpoint unreachable or bad response: {exc}")
-            print("       Re-run with --offline-seed for deterministic generation.")
-            return 1
-
-    if args.limit > 0:
-        records = records[: args.limit]
-
-    # Validate every record before writing.
-    invalid = 0
-    for i, rec in enumerate(records):
-        ok, reason = validate_record(rec)
-        if not ok:
-            invalid += 1
-            print(f"[FAIL] record {i} invalid: {reason}")
-    if invalid:
-        print(f"[FAIL] {invalid} invalid record(s); not writing output.")
-        return 1
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    written = 0
+    teacher_written = 0
+    template_written = 0
+    seen: set[str] = set()
+
     with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if args.offline_seed:
+            print(
+                "[coPPeR] Offline-seed mode: protocol templates + "
+                "multi-turn generator."
+            )
+            for rec in build_offline_records():
+                ok, reason = validate_record(rec)
+                if not ok:
+                    print(f"[FAIL] offline record invalid: {reason}")
+                    return 1
+                seen.add(_record_key(rec))
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                written += 1
+                if args.limit > 0 and written >= args.limit:
+                    break
+            fills = build_multi_turn_records(
+                max(0, args.count - written), args.seed, exclude=seen
+            )
+            for rec in fills:
+                ok, reason = validate_multi_turn_record(rec)
+                if not ok:
+                    print(f"[FAIL] multi-turn record invalid: {reason}")
+                    return 1
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                written += 1
+                template_written += 1
+                if args.limit > 0 and written >= args.limit:
+                    break
+        else:
+            print(f"[coPPeR] Teacher mode: {args.endpoint} (model={args.model})")
+            used_indices: list[int] = []
+            if args.teacher_budget > 0:
+                for _idx, rec in iter_teacher_records(
+                    args.endpoint,
+                    args.model,
+                    timeout=args.timeout,
+                    budget=args.teacher_budget,
+                    seed=args.seed,
+                    used_indices=used_indices,
+                ):
+                    ok, reason = validate_multi_turn_record(rec)
+                    if not ok:
+                        print(f"[WARN] teacher record rejected: {reason}")
+                        continue
+                    key = _record_key(rec)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    f.flush()
+                    written += 1
+                    teacher_written += 1
+                    print(f"[coPPeR] teacher record {teacher_written} flushed")
+                    if args.limit > 0 and written >= args.limit:
+                        break
+                if teacher_written == 0:
+                    print(
+                        "[WARN] No teacher records produced; topping up with "
+                        "deterministic templates."
+                    )
+            start = max(used_indices) + 1 if used_indices else 0
+            fills = build_multi_turn_records(
+                max(0, args.count - written), args.seed, exclude=seen, start=start
+            )
+            for rec in fills:
+                ok, reason = validate_multi_turn_record(rec)
+                if not ok:
+                    print(f"[FAIL] multi-turn record invalid: {reason}")
+                    return 1
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                written += 1
+                template_written += 1
+                if args.limit > 0 and written >= args.limit:
+                    break
+
     print(
-        f"[SUCCESS] Wrote {len(records)} validated protocol SFT record(s) -> {out_path}"
+        f"[SUCCESS] Wrote {written} validated protocol SFT record(s) -> "
+        f"{out_path} (teacher={teacher_written}, template={template_written})"
     )
     return 0
 
