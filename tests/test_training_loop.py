@@ -633,3 +633,150 @@ class TestNumericCheckpointResume:
         # numeric ordering must pick step 1000.
         assert state["step"] == 1000
         assert "optimizer" in state
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 35: grad-accum logged train loss must be the unscaled mean
+# cross-entropy (same scale as evaluate_copper.py), never inflated by
+# grad_accum_steps.
+# ---------------------------------------------------------------------------
+
+
+class TestGradAccumLossScale:
+    """train_step_* and stage loops report unscaled mean CE loss."""
+
+    def test_train_step_causal_lm_returns_unscaled_loss(self):
+        import math
+
+        import numpy as np
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import train_step_causal_lm
+
+        from model import CopperForCausalLM
+
+        cfg = _tiny_pretrain_cfg()
+        torch.manual_seed(123)
+        model = CopperForCausalLM(cfg)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        rng = np.random.default_rng(0)
+        x = torch.from_numpy(rng.integers(1, 64, size=(1, 8))).long()
+        y = x.clone()
+
+        loss_acc1 = train_step_causal_lm(model, x, y, opt, 1)
+        # No optimizer.step() between calls -> identical forward pass -> the
+        # returned scalar must be EXACTLY the same raw loss for any grad_accum.
+        loss_acc4 = train_step_causal_lm(model, x, y, opt, 4)
+        assert loss_acc1 == pytest.approx(loss_acc4, abs=1e-6)
+        # Random-init CE sits near ln(vocab_size) ~ 4.16, NOT 4 * ln(vocab).
+        assert loss_acc1 == pytest.approx(math.log(64), rel=0.2)
+        assert loss_acc4 < 2.0 * loss_acc1
+
+    def test_train_step_sft_returns_unscaled_loss(self):
+        import math
+
+        import numpy as np
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import train_step_sft
+
+        from model import CopperForCausalLM
+
+        cfg = _tiny_pretrain_cfg()
+        torch.manual_seed(123)
+        model = CopperForCausalLM(cfg)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        rng = np.random.default_rng(0)
+        x = torch.from_numpy(rng.integers(1, 64, size=(1, 8))).long()
+        y = torch.full((1, 8), -100, dtype=torch.long)
+        y[0, 4:] = torch.from_numpy(rng.integers(1, 64, size=4)).long()
+
+        loss_acc1 = train_step_sft(model, x, y, opt, 1)
+        loss_acc4 = train_step_sft(model, x, y, opt, 4)
+        assert loss_acc1 == pytest.approx(loss_acc4, abs=1e-6)
+        assert loss_acc1 == pytest.approx(math.log(64), rel=0.2)
+        assert loss_acc4 < 2.0 * loss_acc1
+
+    def test_run_stage_pretrain_start_loss_unscaled(self, tmp_path):
+        import math
+
+        import numpy as np
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import run_stage_pretrain
+
+        from model import CopperForCausalLM
+
+        cfg = _tiny_pretrain_cfg()
+        seq_len = 8
+        rng = np.random.default_rng(0)
+        tokens = rng.integers(1, 64, size=seq_len * 8).astype(np.uint16)
+        packed = tmp_path / "packed"
+        packed.mkdir()
+        tokens.tofile(str(packed / "pretrain_train.bin"))
+
+        torch.manual_seed(123)
+        model = CopperForCausalLM(cfg)
+        result = run_stage_pretrain(
+            model,
+            packed,
+            tmp_path / "ckpt",
+            steps=1,
+            batch_size=1,
+            grad_accum=4,
+            lr=1e-3,
+            seq_len=seq_len,
+        )
+        # Logged window loss must be the MEAN unscaled micro-batch CE (~ln 64),
+        # not the grad_accum-inflated sum (~4 * ln 64 ~ 16.6).
+        assert result["start_loss"] == pytest.approx(math.log(64), rel=0.2)
+        assert result["start_loss"] < 2.0 * math.log(64)
+
+    def test_run_stage_sft_start_loss_unscaled(self, tmp_path):
+        import math
+
+        import numpy as np
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import run_stage_sft
+
+        from model import CopperConfig, CopperForCausalLM
+
+        # SFTDataset yields fixed 2048-token records, so the tiny model must
+        # support that position count (unlike _tiny_pretrain_cfg's max_pos=8).
+        cfg = CopperConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=2048,
+        )
+        rng = np.random.default_rng(0)
+        packed = tmp_path / "packed"
+        packed.mkdir()
+        rng.integers(1, 64, size=2048).astype(np.uint16).tofile(
+            str(packed / "sft_train_inputs.bin")
+        )
+        labels = np.full(2048, -100, dtype=np.int32)
+        labels[1024:] = rng.integers(1, 64, size=1024).astype(np.int32)
+        labels.tofile(str(packed / "sft_train_labels.bin"))
+
+        torch.manual_seed(123)
+        model = CopperForCausalLM(cfg)
+        result = run_stage_sft(
+            model,
+            packed,
+            tmp_path / "ckpt",
+            steps=1,
+            batch_size=1,
+            grad_accum=4,
+            lr=1e-3,
+        )
+        assert result["start_loss"] == pytest.approx(math.log(64), rel=0.2)
+        assert result["start_loss"] < 2.0 * math.log(64)

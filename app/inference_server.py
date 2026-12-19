@@ -8,10 +8,12 @@ Binds to 127.0.0.1:8088 with endpoints:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
 from collections.abc import AsyncGenerator
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ for p in [_project_root, _sys_path_src]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from app.document_protocol import apply_safe_edit, inspect_document
 from data_schemas import EDITOR_TOOLS_SPEC, validate_teacher_output
 from tokenizer_wrapper import CopperTokenizer
 
@@ -65,6 +68,22 @@ class EditSpanResponse(BaseModel):
     valid: bool
     reason: str
     editor_context: dict[str, Any]
+
+
+class ProtocolInspectRequest(BaseModel):
+    """Payload for POST /api/protocol/inspect."""
+
+    path: str
+
+
+class ProtocolApplyRequest(BaseModel):
+    """Payload for POST /api/protocol/apply."""
+
+    path: str
+    edit_spec: dict[str, Any]
+    backup_dir: str | None = None
+    mirror_dir: str | None = None
+    allow_formula_overwrite: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +897,68 @@ async def api_generate_arc_bundle(req: dict[str, Any] | None = None) -> dict[str
     router = _get_model_router()
     export_dir = req.get("export_dir", "exports") if req else "exports"
     return router.generate_arc_a750_bundle(export_dir)
+
+
+# ---------------------------------------------------------------------------
+# 5-Rule Document Protocol Endpoints
+#
+# Deterministic safety protocol (inspect -> backup -> edit -> verify ->
+# mirror). These endpoints NEVER require a loaded neural model.
+# ---------------------------------------------------------------------------
+
+
+def _protocol_jsonable(obj: Any) -> Any:
+    """Recursively convert dataclasses, Paths, and enums to JSON-safe values."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {k: _protocol_jsonable(v) for k, v in dataclasses.asdict(obj).items()}
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return obj.value
+    if isinstance(obj, dict):
+        return {str(k): _protocol_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_protocol_jsonable(v) for v in obj]
+    return obj
+
+
+@app.post("/api/protocol/inspect", response_model=dict[str, Any])
+async def api_protocol_inspect(req: ProtocolInspectRequest) -> dict[str, Any]:
+    """Rule 1: inspect a document's full structure before any edit.
+
+    Returns a structured report (editable, doc_type, headings, tables,
+    sheets, formula_count, metadata). Works without a neural model.
+    """
+    p = Path(req.path)
+    if not p.exists():
+        raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
+    return _protocol_jsonable(inspect_document(p))
+
+
+@app.post("/api/protocol/apply", response_model=dict[str, Any])
+async def api_protocol_apply(req: ProtocolApplyRequest) -> dict[str, Any]:
+    """Rules 1-5: inspect -> dated backup -> structure-preserving edit ->
+    post-save verification -> mirror SHA-256 sync.
+
+    HTTP 200 carries both applied edits and structured protocol refusals
+    (refused_binary / refused_pdf_source_required / refused_formula_overwrite)
+    so clients can read the refusal reason cleanly; HTTP 400 is returned
+    when the edit_spec is invalid.
+    """
+    p = Path(req.path)
+    if not p.exists():
+        raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
+    result = apply_safe_edit(
+        p,
+        req.edit_spec,
+        backup_dir=req.backup_dir,
+        mirror_dir=req.mirror_dir,
+        allow_formula_overwrite=req.allow_formula_overwrite,
+    )
+    body = _protocol_jsonable(result)
+    if result.status == "error":
+        raise HTTPException(status_code=400, detail=body)
+    return body
 
 
 # ---------------------------------------------------------------------------

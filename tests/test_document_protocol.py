@@ -654,5 +654,134 @@ class TestMultiTurnProtocolSft:
             assert runs >= 2
 
 
+# ---------------------------------------------------------------------------
+# Sub-Prompt 35: FastAPI Document Protocol endpoints (no neural model needed)
+# ---------------------------------------------------------------------------
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from fastapi.testclient import TestClient
+
+from app.inference_server import app as fastapi_app
+
+
+class TestProtocolAPIEndpoints:
+    """POST /api/protocol/inspect and /api/protocol/apply via TestClient."""
+
+    @pytest.fixture()
+    def client(self):
+        return TestClient(fastapi_app)
+
+    def test_inspect_markdown(self, client, md_file: Path):
+        resp = client.post("/api/protocol/inspect", json={"path": str(md_file)})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["doc_type"] == "markdown"
+        assert body["editable"] is True
+        assert "Title" in body["headings"]
+
+    def test_inspect_xlsx(self, client, xlsx_file: Path):
+        resp = client.post("/api/protocol/inspect", json={"path": str(xlsx_file)})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["sheets"] == ["Sheet1"]
+        assert body["formula_count"] >= 1
+
+    def test_inspect_missing_file_returns_404(self, client, tmp_path: Path):
+        resp = client.post(
+            "/api/protocol/inspect", json={"path": str(tmp_path / "ghost.md")}
+        )
+        assert resp.status_code == 404
+
+    def test_apply_markdown_backup_verify_mirror(
+        self, client, md_file: Path, tmp_path: Path
+    ):
+        import re
+
+        bdir = tmp_path / "backups"
+        mirror = tmp_path / "mirror"
+        resp = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(md_file),
+                "edit_spec": {
+                    "operation": "replace",
+                    "find": "Draft",
+                    "replace": "Final",
+                },
+                "backup_dir": str(bdir),
+                "mirror_dir": str(mirror),
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "applied"
+        assert body["verification_status"] == "verified"
+        assert body["mirror_synced"] is True
+        assert body["sha256_match"] is True
+        assert "Final status" in md_file.read_text(encoding="utf-8")
+
+        # Rule 2: dated backup file created in the requested backup dir.
+        backup = Path(body["backup_path"])
+        assert backup.exists()
+        assert re.search(r"report_backup_\d{4}-\d{2}-\d{2}", backup.name)
+        assert "Draft status" in backup.read_text(encoding="utf-8")
+
+        # Rule 5: mirror SHA-256 matches the edited original.
+        assert sha256_of(mirror / "report.md") == sha256_of(md_file)
+
+    def test_apply_dwg_returns_structured_refusal(self, client, dwg_file: Path):
+        resp = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(dwg_file),
+                "edit_spec": {"operation": "move", "target": "wall"},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "refused_binary"
+        report = body["changelog"]["refusal_report"]
+        assert report["doc_type"] == "cad_binary"
+        assert report["recommended_action"]
+
+    def test_apply_xlsx_formula_guard_and_override(self, client, xlsx_file: Path):
+        spec = {"operation": "set_cell", "cell": "B4", "value": 42}
+        resp = client.post(
+            "/api/protocol/apply", json={"path": str(xlsx_file), "edit_spec": spec}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "refused_formula_overwrite"
+
+        resp2 = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(xlsx_file),
+                "edit_spec": spec,
+                "allow_formula_overwrite": True,
+            },
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["status"] == "applied"
+
+    def test_apply_invalid_edit_spec_returns_400(self, client, md_file: Path):
+        resp = client.post(
+            "/api/protocol/apply",
+            json={"path": str(md_file), "edit_spec": {}},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"]["status"] == "error"
+
+    def test_apply_missing_file_returns_404(self, client, tmp_path: Path):
+        resp = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(tmp_path / "ghost.md"),
+                "edit_spec": {"operation": "replace"},
+            },
+        )
+        assert resp.status_code == 404
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

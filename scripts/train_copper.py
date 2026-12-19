@@ -255,12 +255,13 @@ def train_step_causal_lm(model, batch_x, batch_y, optimizer, grad_accum_steps):
     logits = model(input_ids=batch_x)["logits"]
     shift_logits = logits[:, :-1, :].reshape(-1, logits.size(-1))
     shift_labels = batch_y[:, 1:].reshape(-1)
-    loss = (
-        F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
-        / grad_accum_steps
-    )
-    loss.backward()
-    return loss.detach().item() * grad_accum_steps
+    raw_loss = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+    # Backward uses the grad-accum-scaled loss; the RETURNED scalar is the
+    # true unscaled micro-batch mean cross-entropy (same scale as
+    # evaluate_copper.py), independent of grad_accum_steps.
+    scaled_loss = raw_loss / grad_accum_steps
+    scaled_loss.backward()
+    return float(raw_loss.detach().item())
 
 
 def train_step_sft(model, batch_x, batch_y, optimizer, grad_accum_steps):
@@ -278,17 +279,16 @@ def train_step_sft(model, batch_x, batch_y, optimizer, grad_accum_steps):
     if not valid_mask.any():
         # No valid labels — reuse the forward pass we already computed with a
         # zero loss that still supports backward (no second forward pass).
-        loss_val = logits_sft[:, -1, :].sum() * 0.0 / grad_accum_steps
+        raw_loss = logits_sft[:, -1, :].sum() * 0.0
     else:
-        loss_val = (
-            F.cross_entropy(
-                shift_logits[valid_mask], shift_labels[valid_mask], ignore_index=-100
-            )
-            / grad_accum_steps
+        raw_loss = F.cross_entropy(
+            shift_logits[valid_mask], shift_labels[valid_mask], ignore_index=-100
         )
-
-    loss_val.backward()
-    return loss_val.detach().item() * grad_accum_steps
+    # Backward uses the grad-accum-scaled loss; the RETURNED scalar is the
+    # true unscaled micro-batch mean cross-entropy (see train_step_causal_lm).
+    scaled_loss = raw_loss / grad_accum_steps
+    scaled_loss.backward()
+    return float(raw_loss.detach().item())
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +373,7 @@ def run_stage_pretrain(
         # grad_accum inside train_step_causal_lm).
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        micro_count = 0
         for _micro in range(grad_accum):
             try:
                 batch_x, batch_y = next(data_loader_iter)
@@ -387,7 +388,12 @@ def run_stage_pretrain(
                 model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
             )
             accum_loss += loss_val
-        running_loss += accum_loss
+            micro_count += 1
+        # Logged / trainer-state loss is the MEAN unscaled micro-batch
+        # cross-entropy over the accumulation window (same scale as
+        # evaluate_copper.py), never the grad_accum-inflated sum.
+        window_loss = accum_loss / max(1, micro_count)
+        running_loss += window_loss
 
         global_step += 1
         scheduler.step(global_step - 1)
@@ -396,10 +402,10 @@ def run_stage_pretrain(
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        losses_recorded.append(accum_loss)
+        losses_recorded.append(window_loss)
         pbar.set_postfix(
             {
-                "loss": f"{accum_loss:.4f}",
+                "loss": f"{window_loss:.4f}",
                 "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
             }
         )
@@ -413,7 +419,7 @@ def run_stage_pretrain(
                 checkpoint_dir / "stage1_pretrain_latest",
                 1,
                 global_step,
-                accum_loss,
+                window_loss,
                 optimizer=optimizer,
                 scheduler=scheduler,
             )
@@ -517,6 +523,7 @@ def run_stage_sft(
         # across `grad_accum` micro-batches.
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        micro_count = 0
         for _micro in range(grad_accum):
             try:
                 batch_x, batch_y = next(data_loader_iter)
@@ -531,16 +538,21 @@ def run_stage_sft(
                 model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
             )
             accum_loss += loss_val
+            micro_count += 1
+        # Logged / trainer-state loss is the MEAN unscaled micro-batch
+        # cross-entropy over the accumulation window (same scale as
+        # evaluate_copper.py), never the grad_accum-inflated sum.
+        window_loss = accum_loss / max(1, micro_count)
 
         global_step += 1
         scheduler.step(global_step - 1)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        losses_recorded.append(accum_loss)
+        losses_recorded.append(window_loss)
         pbar.set_postfix(
             {
-                "loss": f"{accum_loss:.4f}",
+                "loss": f"{window_loss:.4f}",
                 "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
             }
         )
@@ -553,7 +565,7 @@ def run_stage_sft(
                 checkpoint_dir / "stage2_sft_latest",
                 2,
                 global_step,
-                accum_loss,
+                window_loss,
                 optimizer=optimizer,
                 scheduler=scheduler,
             )
