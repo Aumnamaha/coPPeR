@@ -927,3 +927,59 @@ class TestCopper2BEvalAndExport:
         assert any(k.startswith("mtp_head.") for k in keys)
         # Backbone tensors keep the HF `model.` prefix.
         assert any(k.startswith("model.") for k in keys)
+
+
+class TestGGUFBreakdownConsistency:
+    """Regression (Sub-Prompt 38): the logged dtype breakdown must count
+    exactly the tensors written to the GGUF v3 binary."""
+
+    def test_breakdown_sum_equals_tensor_count(self, tmp_path):
+        from scripts.export_gguf import export_gguf
+        from src.model import CopperConfig, CopperForCausalLM
+
+        cfg = CopperConfig(
+            vocab_size=96,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+        )
+        model = CopperForCausalLM(cfg)
+        ckpt_dir = tmp_path / "tiny_ckpt"
+        model.save_pretrained(ckpt_dir)
+
+        # Hand-built tokenizer JSON mirroring TestGGUFV3SpecCompliance.
+        special = ["<|pad|>", "<|unk|>", "<|bos|>", "<|eos|>"]
+        vocab = {name: i for i, name in enumerate(special)}
+        for i in range(96 - len(special)):
+            vocab[f"<|btok_{i}|>"] = len(special) + i
+        tj = {
+            "model": {"type": "BPE", "vocab": vocab, "merges": ["<|pad|> <|unk|>"]},
+            "added_tokens": [
+                {"id": i, "content": s, "special": True} for i, s in enumerate(special)
+            ],
+        }
+        tok_path = tmp_path / "tokenizer.json"
+        with open(str(tok_path), "w", encoding="utf-8") as f:
+            json.dump(tj, f)
+
+        results = export_gguf(
+            checkpoint_dir=ckpt_dir,
+            tokenizer_path=tok_path,
+            out_dir=tmp_path,
+            quantize="q8_0",
+        )
+        breakdown = results["type_breakdown"]
+        # The dtype breakdown must sum to the exact exported tensor count.
+        assert sum(breakdown.values()) == results["tensor_count"]
+        assert "Q8_0" in breakdown  # q8_0 export must quantize block tensors
+
+        # GGUF v3 header tensor count (u64 at bytes 8:16) matches as well.
+        with open(results["gguf_binary"], "rb") as f:
+            head = f.read(16)
+        assert head[:4] == b"GGUF", f"Bad GGUF magic: {head[:4]!r}"
+        assert int.from_bytes(head[4:8], "little") == 3, "Expected GGUF v3"
+        header_tensors = int.from_bytes(head[8:16], "little")
+        # 2-layer backbone: 3 shared tensors + 9 per layer * 2 = 21.
+        assert header_tensors == results["tensor_count"] == 21

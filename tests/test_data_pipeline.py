@@ -289,6 +289,90 @@ class TestRunAgyUTF8Handling:
         assert call_kwargs.get("errors") == "replace"
 
 
+# ============================================================
+# Synthetic docs deterministic synthesizer tests (Sub-Prompt 38)
+# ============================================================
+class TestSyntheticDocsGenerator:
+    """Deterministic offline synthesizer: schema, uniqueness, diversity."""
+
+    def test_200_docs_unique_and_schema(self):
+        from scripts.generate_synthetic_docs import (
+            CATEGORY_PROMPTS,
+            DOC_CATEGORIES,
+            generate_deterministic_document,
+        )
+
+        seen_hashes = set()
+        seen_categories = set()
+        for i in range(200):
+            rec = generate_deterministic_document(i, seed=42)
+            assert set(rec) == {
+                "doc_id",
+                "category",
+                "content",
+                "system_prompt",
+                "user_prompt",
+            }
+            assert rec["category"] in DOC_CATEGORIES
+            assert rec["category"] in CATEGORY_PROMPTS
+            assert rec["doc_id"] == f"doc_42_{i:06d}"
+            # Rich multi-section documents (MIN_WORDS top-up = 1150).
+            assert len(rec["content"].split()) >= 1000
+            digest = content_hash(rec["content"])
+            assert digest not in seen_hashes, f"duplicate content at index {i}"
+            seen_hashes.add(digest)
+            seen_categories.add(rec["category"])
+        assert len(seen_hashes) == 200
+        # Round-robin category assignment covers all 8 categories.
+        assert seen_categories == set(DOC_CATEGORIES)
+
+    def test_determinism_and_seed_sensitivity(self):
+        from scripts.generate_synthetic_docs import generate_deterministic_document
+
+        a = generate_deterministic_document(7, seed=42)
+        b = generate_deterministic_document(7, seed=42)
+        c = generate_deterministic_document(7, seed=43)
+        assert a == b  # same seed -> identical record
+        assert a["content"] != c["content"]  # different seed -> different doc
+
+    def test_cli_overwrite_writes_exact_count(self, tmp_path):
+        """Default runs overwrite deterministically; --resume appends."""
+        import subprocess
+
+        out = tmp_path / "docs.jsonl"
+        script = str(
+            Path(__file__).resolve().parent.parent
+            / "scripts"
+            / "generate_synthetic_docs.py"
+        )
+        cmd = [
+            sys.executable,
+            script,
+            "--count",
+            "4",
+            "--seed",
+            "42",
+            "--output",
+            str(out),
+        ]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=120, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        lines1 = [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(lines1) == 4
+        # Second run overwrites (deterministic regeneration), not appends.
+        result2 = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=120, check=False
+        )
+        assert result2.returncode == 0, result2.stderr
+        lines2 = [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(lines2) == 4
+        assert lines1 == lines2
+        for line in lines2:
+            json.loads(line)  # valid JSON per line
+
+
 if __name__ == "__main__":
     # Run live smoke when executed directly
     print("Running live 2-document smoke test...")

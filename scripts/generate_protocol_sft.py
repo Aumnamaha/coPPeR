@@ -495,6 +495,17 @@ TYPO_CASES: list[tuple[str, str, str]] = [
     ),
     ("teh", "the", "The teh appendix was missing from the packet."),
     ("formar", "farmer", "The formar planted rice in the north field."),
+    (
+        "former",
+        "farmer",
+        "The former agreed to supply 40 tonnes of wheat to the mill.",
+    ),
+    (
+        "affect",
+        "effect",
+        "The delay had a major affect on the harvest schedule.",
+    ),
+    ("ledger", "odger", "Reconcile the ledger before the quarterly audit closes."),
 ]
 
 # (wrong expression, corrected expression)
@@ -505,6 +516,12 @@ ARITH_BUGS: list[tuple[str, str]] = [
     ("24*6=124", "24*6=144"),
     ("80/4=22", "80/4=20"),
     ("15% of 200 is 45", "15% of 200 is 30"),
+    ("18*5=100", "18*5=90"),
+    ("250-75=185", "250-75=175"),
+    ("36/6=7", "36/6=6"),
+    ("20% of 450 is 100", "20% of 450 is 90"),
+    ("90+35=135", "90+35=125"),
+    ("15*4=70", "15*4=60"),
 ]
 
 CLIENTS = [
@@ -514,9 +531,21 @@ CLIENTS = [
     "Kaveri Textiles",
     "Orbit Analytics",
     "Sundar Estates",
+    "Godrej AgriMart",
+    "Delta Paper Mills",
+    "Anant Steel Works",
+    "Coastal Spice Exports",
+    "Nirmal Fertilizers",
+    "Vertex Data Systems",
 ]
 
-MIRROR_DIRS = [r"D:\Backups\coPPeR", r"E:\Mirror\coPPeR", r"F:\Docs\Mirror"]
+MIRROR_DIRS = [
+    r"D:\Backups\coPPeR",
+    r"E:\Mirror\coPPeR",
+    r"F:\Docs\Mirror",
+    r"G:\Archive\coPPeR",
+    r"\\fileserver\coPPeR-mirror",
+]
 
 CONFIRM_REPLIES = [
     "OK proceed",
@@ -524,6 +553,10 @@ CONFIRM_REPLIES = [
     "Go ahead and apply all fixes",
     "Yeah, apply them all",
     "Yes, go ahead with the cleanup",
+    "OK, apply everything",
+    "Yes, that looks right",
+    "Yeah, proceed with all fixes",
+    "Go ahead with the full cleanup",
 ]
 
 CANCEL_REPLIES = [
@@ -532,12 +565,16 @@ CANCEL_REPLIES = [
     "Leave it untouched for now",
     "No, cancel - I will fix it manually",
     "Stop, do not edit anything",
+    "No, hold off for now",
+    "Do not touch the file yet",
+    "Stop, we will review it tomorrow",
 ]
 
 FORMULA_OVERRIDE_REPLY = "Yes, overwrite the formula as requested"
 
 INSTRUCTION_TEMPLATES = [
     "hey , please replace {a} with {b} in the whole document and also look for any bugs",
+    "hey , please replace {a} to {b} in the whole document and also look for any bugs",
     "please review this document, fix the typos and double-check the arithmetic for me",
     "scan this file for bugs, formatting issues and wrong totals, then tell me what you found",
     "can you clean up this document? fix spelling mistakes and any calculation errors you notice",
@@ -576,18 +613,63 @@ TEXT_FAMILIES = [
         "Phase 2 kickoff depends on vendor sign-off.",
     ),
     ("lab_report", ".md", "LAB REPORT", "Instrument calibration verified at 09:00."),
+    (
+        "procurement_contract",
+        ".md",
+        "PROCUREMENT CONTRACT",
+        "Delivery schedule: net-45 after goods-receipt verification.",
+    ),
+    (
+        "agri_supply_agreement",
+        ".md",
+        "AGRI-SUPPLY AGREEMENT",
+        "Quantity tolerance: +/- 2% on contracted tonnage.",
+    ),
+    (
+        "inventory_ledger",
+        ".csv",
+        "INVENTORY LEDGER",
+        "sku,qty,unit_cost\nSKU-101,40,12.5\nSKU-102,75,8.75",
+    ),
+    (
+        "api_runbook",
+        ".md",
+        "API RUNBOOK",
+        "On-call rotation: weekly; P1 escalation within 15 minutes.",
+    ),
+    (
+        "gfm_report",
+        ".md",
+        "QUARTERLY REPORT",
+        "All figures in USD thousands unless stated otherwise.",
+    ),
+    (
+        "proofreading_draft",
+        ".md",
+        "PROOFREADING DRAFT",
+        "Reviewer marks are inline; do not accept tracked changes yet.",
+    ),
 ]
 
-XLSX_FORMULAS = ["=SUM(B1:B3)", "=B1+B2+B3", "=AVERAGE(B1:B3)", "=B1*B2"]
-XLSX_VALUES = [125, 999, 42, 750]
+XLSX_FORMULAS = [
+    "=SUM(B1:B3)",
+    "=B1+B2+B3",
+    "=AVERAGE(B1:B3)",
+    "=B1*B2",
+    "=SUM(C1:C5)",
+    "=B1*1.18",
+]
+XLSX_VALUES = [125, 999, 42, 750, 64, 1180]
 
 CAD_CASES = [
     ("floorplan", ".dwg", "AutoCAD"),
     ("site_plan", ".dxf", "any CAD editor"),
     ("structure_model", ".rvt", "Revit"),
+    ("elevation_view", ".dwg", "AutoCAD"),
+    ("service_layout", ".dxf", "any CAD editor"),
 ]
 
-PDF_SIBLINGS = [".docx", ".xlsx", ".docx"]
+PDF_SIBLINGS = [".docx", ".xlsx", ".docx", ".md", ".xlsx"]
 
 
 def _record_key(record: dict[str, Any]) -> str:
@@ -610,6 +692,44 @@ def _date_for(i: int) -> str:
     return f"2026-{(i % 12) + 1:02d}-{(i % 27) + 1:02d}"
 
 
+def _bonus_bug(rng: random.Random) -> tuple[str, str, str] | None:
+    """Occasionally add a duplicate-clause or formatting bug to a document.
+
+    Returns ``(extra_doc_lines, issue_text, change_text)`` or ``None`` when
+    the document only carries the standard typo + arithmetic bugs.
+    """
+    kind = rng.randrange(4)
+    if kind == 0:
+        clause = "Payment terms: net-30; late fees apply after the due date."
+        return (
+            f"{clause}\n{clause}",
+            f'Duplicate clause: "{clause}" appears twice in the document.',
+            f'removed the duplicated clause "{clause}" and kept the first occurrence',
+        )
+    if kind == 1:
+        return (
+            "| Item | Qty | Price\n|---|---|\n| Wheat | 40 | 1,250 |",
+            (
+                "Formatting bug: the GFM table separator row is missing the "
+                "right-hand pipe, so strict renderers drop the table."
+            ),
+            "repaired the table separator row to valid GFM syntax",
+        )
+    if kind == 2:
+        return (
+            (
+                "# Overview\n### Details\nContent sits under an orphaned H3 "
+                "heading with no H2 in between."
+            ),
+            (
+                "Formatting bug: the heading outline skips from H1 to H3 with "
+                "no H2 in between."
+            ),
+            "renumbered the headings so the outline is contiguous (H1 -> H2)",
+        )
+    return None
+
+
 def _text_document(
     fname: str,
     title: str,
@@ -619,10 +739,12 @@ def _text_document(
     client: str,
     date: str,
     idx: int,
+    bonus: tuple[str, str, str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Build a text-family document with a known typo and arithmetic bug."""
     wrong_word, right_word, typo_sentence = typo_case
     wrong_expr, right_expr = arith
+    bonus_lines = bonus[0] if bonus else ""
     doc = (
         f"--- {fname} ---\n"
         f"# {title} #{2000 + idx}\n"
@@ -631,7 +753,8 @@ def _text_document(
         f"{typo_sentence}\n"
         f"Budget check: {wrong_expr}.\n"
         f"{extra}\n"
-        f"Reference: DOC-{2000 + idx}-{idx % 97:02d}\n"
+        + (f"{bonus_lines}\n" if bonus_lines else "")
+        + f"Reference: DOC-{2000 + idx}-{idx % 97:02d}\n"
     )
     issues = [
         f'Typo: "{wrong_word}" should be "{right_word}".',
@@ -641,6 +764,9 @@ def _text_document(
         f'replaced "{wrong_word}" with "{right_word}"',
         f'corrected "{wrong_expr}" to "{right_expr}"',
     ]
+    if bonus:
+        issues.append(bonus[1])
+        changes.append(bonus[2])
     return doc, issues, changes
 
 
@@ -679,7 +805,15 @@ def _make_record(
         stem, ext, title, extra = TEXT_FAMILIES[i % len(TEXT_FAMILIES)]
         fname = f"{stem}_{2000 + i}{ext}"
         doc, issues, _ = _text_document(
-            fname, title, extra, typo_case, arith, client, date, i
+            fname,
+            title,
+            extra,
+            typo_case,
+            arith,
+            client,
+            date,
+            i,
+            bonus=_bonus_bug(rng),
         )
         instruction = rng.choice(INSTRUCTION_TEMPLATES).format(
             a=typo_case[0], b=typo_case[1]
@@ -860,7 +994,15 @@ def _make_record(
     stem, ext, title, extra = TEXT_FAMILIES[i % len(TEXT_FAMILIES)]
     fname = f"{stem}_{2000 + i}{ext}"
     doc, issues, changes = _text_document(
-        fname, title, extra, typo_case, arith, client, date, i
+        fname,
+        title,
+        extra,
+        typo_case,
+        arith,
+        client,
+        date,
+        i,
+        bonus=_bonus_bug(rng),
     )
     instruction = rng.choice(INSTRUCTION_TEMPLATES).format(
         a=typo_case[0], b=typo_case[1]

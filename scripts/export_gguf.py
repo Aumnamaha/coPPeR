@@ -480,9 +480,19 @@ def export_gguf(
             GGML_TYPE_Q8_0: "Q8_0",
         }[gt]
         type_breakdown[label] = type_breakdown.get(label, 0) + 1
+    # Consistency guard: the logged dtype breakdown must count exactly the
+    # tensors written into the GGUF v3 binary (regression: a stale hardcoded
+    # 'F32' count once printed 57 in a 21-tensor smoke export).
+    breakdown_sum = sum(type_breakdown.values())
+    if breakdown_sum != total_tensors:
+        raise RuntimeError(
+            f"GGUF dtype breakdown inconsistent: sum={breakdown_sum} != "
+            f"tensor_count={total_tensors} ({type_breakdown})"
+        )
     print(
         f"Exporting {total_tensors} tensors "
-        f"({parameter_count} parameters) breakdown={type_breakdown}"
+        f"({parameter_count} parameters) breakdown={type_breakdown} "
+        f"(breakdown_sum={breakdown_sum})"
     )
 
     # -----------------------------------------------------------------------
@@ -718,6 +728,7 @@ def export_gguf(
         "gguf_binary": str(gguf_path),
         "quantization": quantize or "none",
         "tensor_count": total_tensors,
+        "type_breakdown": type_breakdown,
         "file_size_bytes": file_size,
         "parameter_count": parameter_count,
         "rope_permuted": rope_permute,
