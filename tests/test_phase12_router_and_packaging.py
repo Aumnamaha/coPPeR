@@ -783,5 +783,75 @@ class TestPythonDLLBundling:
         ), "Should search for _cffi_backend.pyd across site-packages paths"
 
 
+# ---------------------------------------------------------------------------
+# Sub-Prompt 34 regressions: llama-server port alignment + training launcher
+# ---------------------------------------------------------------------------
+
+
+class TestPortAlignmentAndTrainingLauncher:
+    """Default llama-server port must be 8080 across router + inference server,
+    and scripts/run_full_training.ps1 must be valid PowerShell 5.1 source."""
+
+    def test_default_llama_server_port_is_8080_in_both_modules(self):
+        """app/model_router.py and app/inference_server.py must both default to
+        port 8080 (no stale 8081 default anywhere)."""
+        router_src = (_root / "app" / "model_router.py").read_text(encoding="utf-8")
+        server_src = (_root / "app" / "inference_server.py").read_text(encoding="utf-8")
+
+        assert (
+            "http://127.0.0.1:8080/v1" in router_src
+        ), "model_router.py must default to http://127.0.0.1:8080/v1"
+        assert "8081" not in router_src, "stale 8081 default in model_router.py"
+
+        assert "http://127.0.0.1:8080/v1/completions" in server_src, (
+            "inference_server.py LLAMA_CPP_URL default must be "
+            "http://127.0.0.1:8080/v1/completions"
+        )
+        assert "8081" not in server_src, "stale 8081 default in inference_server.py"
+
+    def test_env_override_still_supported(self):
+        """The LLAMA_CPP_URL environment variable override must remain intact."""
+        server_src = (_root / "app" / "inference_server.py").read_text(encoding="utf-8")
+        assert (
+            'os.environ.get("LLAMA_CPP_URL"' in server_src
+        ), "LLAMA_CPP_URL env-var override must be preserved"
+
+    def test_run_full_training_ps1_parses_without_errors(self):
+        """scripts/run_full_training.ps1 must parse with zero PowerShell errors."""
+        import subprocess
+
+        ps1_path = _root / "scripts" / "run_full_training.ps1"
+        assert ps1_path.exists(), "scripts/run_full_training.ps1 must exist"
+        ps1_win = str(ps1_path).replace("'", "''")
+        cmd = (
+            "$t = $null; $e = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{ps1_win}', [ref]$t, [ref]$e) | Out-Null; "
+            "if ($e.Count -gt 0) { $e | ForEach-Object { Write-Output $_.Message }; "
+            "exit 1 } else { Write-Output 'PARSE_OK' }"
+        )
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", cmd],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert (
+            result.returncode == 0
+        ), f"PowerShell parse failed:\n{result.stdout}\n{result.stderr}"
+        assert "PARSE_OK" in result.stdout
+
+    def test_run_full_training_ps1_no_bash_and_no_bom(self):
+        """PowerShell 5.1 script must contain no && operator and no UTF-8 BOM."""
+        ps1_path = _root / "scripts" / "run_full_training.ps1"
+        raw = ps1_path.read_bytes()
+        assert (
+            raw[:3] != b"\xef\xbb\xbf"
+        ), "run_full_training.ps1 must be UTF-8 without BOM"
+        text = raw.decode("utf-8")
+        assert "&&" not in text, "PowerShell 5.1 does not support the && operator"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

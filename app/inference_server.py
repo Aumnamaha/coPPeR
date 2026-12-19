@@ -78,7 +78,7 @@ _available_backends: list[str] = []
 
 # Backend configuration from environment
 _COPPER_BACKEND = os.environ.get("COPPER_BACKEND", "pytorch")
-_LLAMA_CPP_URL = os.environ.get("LLAMA_CPP_URL", "http://127.0.0.1:8081/v1/completions")
+_LLAMA_CPP_URL = os.environ.get("LLAMA_CPP_URL", "http://127.0.0.1:8080/v1/completions")
 _LMSTUDIO_URL = os.environ.get("LMSTUDIO_URL", "http://192.168.56.1:1234/v1")
 
 
@@ -254,7 +254,7 @@ def _detect_available_backends() -> list[str]:
     if (
         _LLAMA_CPP_URL
         and not _LLAMA_CPP_URL.endswith("v1/completions")
-        or "8081" in _LLAMA_CPP_URL
+        or "8080" in _LLAMA_CPP_URL
     ):
         backends.append("llamacpp")
     if _LMSTUDIO_URL:

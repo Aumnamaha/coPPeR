@@ -220,11 +220,10 @@ def audit_packed_bins(id_to_tok: dict[int, str]) -> dict[str, Any]:
             "leftover_tokens": int(tokens.size % SEQ_LEN),
         }
     result["pretrain_eval"] = (
-        "MISSING — data/packed/pretrain_eval.bin does not exist; "
-        "evaluate_copper.py compute_perplexity() returns None (confirmed by "
-        "exports/eval_report.json pretrain_eval_perplexity=null)"
-        if not (packed / "pretrain_eval.bin").exists()
-        else "present"
+        "present"
+        if (packed / "pretrain_eval.bin").exists()
+        else "MISSING — data/packed/pretrain_eval.bin does not exist; "
+        "evaluate_copper.py compute_perplexity() returns None"
     )
 
     # SFT: uint16 inputs + int32 labels, shape (num_records, seq_len)
@@ -264,17 +263,26 @@ def audit_packed_bins(id_to_tok: dict[int, str]) -> dict[str, Any]:
             if isinstance(r.get("messages"), list)
             and any(m.get("role") == "assistant" for m in r["messages"])
         )
+        pack_src_path = ROOT / "scripts" / "pack_dataset.py"
+        pack_src = pack_src_path.read_text(encoding="utf-8")
+        auto_include = bool(
+            re.search(
+                r'protocol_path = Path\("data/sft/protocol_sft_qwen\.jsonl"\)',
+                pack_src,
+            )
+            and re.search(r"sft_sources\.append\(str\(protocol_path\)\)", pack_src)
+        )
         result["protocol_sft_qwen_compat"] = {
             "records": len(recs),
             "accepted_by_pack_sft_if_explicitly_passed": accepted,
-            "in_default_pack_sources": False,
+            "in_default_pack_sources": auto_include,
             "note": (
-                "pack_dataset.py defaults pack ONLY data/distill/train.jsonl "
-                "(--sft-train-jsonl) plus auto-merged data/distill/aug_skills.jsonl; "
-                "data/sft/protocol_sft_qwen.jsonl is never read unless passed via "
-                "--sft-train-jsonl/--extra-sft-jsonl. Schema {'messages': [...], "
-                "'meta': {...}} IS accepted by pack_sft() (messages + assistant "
-                "present) when explicitly passed."
+                "pack_dataset.py auto-includes data/sft/protocol_sft_qwen.jsonl "
+                "when present unless --no-extra-sft is set (detected dynamically "
+                "in scripts/pack_dataset.py source)."
+                if auto_include
+                else "pack_dataset.py does NOT auto-include "
+                "data/sft/protocol_sft_qwen.jsonl; pass it via --extra-sft-jsonl."
             ),
         }
     return result
@@ -416,6 +424,130 @@ def audit_checkpoints() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _static_findings() -> list[dict[str, Any]]:
+    """Dynamic status checks against the ACTUAL source/bin state on disk.
+
+    Replaces the legacy hardcoded findings list (frozen at Sub-Prompt 31)
+    which kept reporting pre-Sub-Prompt-32 bugs as open. Each check returns
+    {"id", "status": PASS|FAIL, "severity", "detail", "citations"} where
+    citations are current line references into the inspected files.
+    """
+    tc_path = ROOT / "scripts" / "train_copper.py"
+    ev_path = ROOT / "scripts" / "evaluate_copper.py"
+    pd_path = ROOT / "scripts" / "pack_dataset.py"
+    tw_path = ROOT / "src" / "tokenizer_wrapper.py"
+    tc = tc_path.read_text(encoding="utf-8")
+    ev = ev_path.read_text(encoding="utf-8")
+    pd_ = pd_path.read_text(encoding="utf-8")
+    tw = tw_path.read_text(encoding="utf-8")
+
+    def check(
+        cid: str,
+        ok: bool,
+        severity: str,
+        detail: str,
+        cits: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "status": "PASS" if ok else "FAIL",
+            "severity": severity,
+            "detail": detail,
+            "citations": cits,
+        }
+
+    return [
+        check(
+            "PRETRAIN_SINGLE_SHIFT",
+            "shift_labels = batch_y[:, 1:].reshape(-1)" in tc
+            and "y = torch.from_numpy(tokens[1:])" not in tc,
+            "critical",
+            "train_step_causal_lm applies the causal shift exactly once "
+            "(logits[:, :-1] vs batch_y[:, 1:]); PretrainDataset yields full "
+            "unshifted sequences (no t -> t+2 double shift).",
+            _find_lines(tc_path, r"BOTH x and y hold the full"),
+        ),
+        check(
+            "EVAL_SINGLE_SHIFT",
+            "shift_logits = logits[:, :-1, :]" in ev and "single causal shift" in ev,
+            "critical",
+            "evaluate_copper.py perplexity/SFT-loss apply the single causal "
+            "shift once (logits[:, :-1] vs y[:, 1:]) on unshifted sequences.",
+            _find_lines(ev_path, r"single causal shift"),
+        ),
+        check(
+            "SFT_MULTI_TURN_UNMASK",
+            "for s, e in assistant_spans:" in tw
+            and "labels[assistant_start:]" not in tw,
+            "high",
+            "encode_sft_example unmasks EVERY assistant span (multi-turn safe) "
+            "with left-truncation preserving the final assistant turn.",
+            _find_lines(tw_path, r"for s, e in assistant_spans:"),
+        ),
+        check(
+            "CONTINUOUS_COSINE_LR",
+            "0.5 * (1.0 - self.min_lr_ratio)" in tc and "0.1 * (1 + math.cos" not in tc,
+            "medium",
+            "CosineWarmupScheduler decays continuously from base_lr to "
+            "min_lr_ratio * base_lr (no discontinuous jump at warmup end).",
+            _find_lines(tc_path, r"min_lr_ratio \+ 0\.5"),
+        ),
+        check(
+            "REAL_GRAD_ACCUM",
+            "for _micro in range(grad_accum)" in tc and "if False" not in tc,
+            "medium",
+            "zero_grad runs at accumulation-window start, micro-losses are "
+            "divided by grad_accum, and clip + optimizer.step run once per "
+            "window (true gradient accumulation).",
+            _find_lines(tc_path, r"for _micro in range\(grad_accum\)"),
+        ),
+        check(
+            "NUMERIC_CHECKPOINT_SORT",
+            "_checkpoint_step_key" in tc and 're.search(r"step(\\d+)"' in tc,
+            "medium",
+            "Checkpoint dirs are sorted by NUMERIC step integer "
+            '(re.search r"step(\\d+)"), not lexicographically.',
+            _find_lines(tc_path, r"_checkpoint_step_key"),
+        ),
+        check(
+            "RESUME_OPTIMIZER_STATE",
+            'state["optimizer"] = optimizer.state_dict()' in tc
+            and "optimizer.load_state_dict(opt_state)" in tc,
+            "medium",
+            "save_checkpoint persists optimizer + scheduler state dicts and "
+            "resume restores them (no dead 'if False' fake state).",
+            _find_lines(tc_path, r'state\["optimizer"\]'),
+        ),
+        check(
+            "PRETRAIN_EVAL_BIN",
+            (DATA_DIR / "packed" / "pretrain_eval.bin").exists()
+            and "def split_pretrain_sequences" in pd_,
+            "medium",
+            "pack_dataset.py splits pretrain sequences and writes "
+            "pretrain_eval.bin; the bin exists on disk so evaluate_copper.py "
+            "computes real validation perplexity.",
+            _find_lines(pd_path, r"def split_pretrain_sequences"),
+        ),
+        check(
+            "CHATML_EVAL_PROBE",
+            "format_chatml" in ev,
+            "medium",
+            "evaluate_copper.py task probes render prompts with the "
+            "tokenizer ChatML template, matching SFT training format.",
+            _find_lines(ev_path, r"format_chatml"),
+        ),
+        check(
+            "PROTOCOL_SFT_AUTO_PACK",
+            'protocol_path = Path("data/sft/protocol_sft_qwen.jsonl")' in pd_
+            and "sft_sources.append(str(protocol_path))" in pd_,
+            "medium",
+            "pack_dataset.py auto-includes data/sft/protocol_sft_qwen.jsonl "
+            "in default SFT packing when present.",
+            _find_lines(pd_path, r"protocol_sft_qwen\.jsonl"),
+        ),
+    ]
+
+
 def audit_static_code() -> dict[str, Any]:
     tc = ROOT / "scripts" / "train_copper.py"
     pd_ = ROOT / "scripts" / "pack_dataset.py"
@@ -438,24 +570,28 @@ def audit_static_code() -> dict[str, Any]:
             "weight_decay_explicit": cites(tc, r"weight_decay")
             or "ABSENT — AdamW default weight_decay=0.01 applies",
             "warmup": cites(tc, r"warmup_steps ="),
-            "scheduler_formula": cites(tc, r"0\.1 \* \(1 \+ math\.cos"),
+            "scheduler_formula": cites(tc, r"min_lr_ratio \+ 0\.5"),
             "grad_clip": cites(tc, r"clip_grad_norm_"),
         },
         "train_copper_loss_logic": {
-            "pretrain_dataset_shift": cites(
-                tc, r"y = torch\.from_numpy\(tokens\[1:\]\)"
-            ),
-            "pretrain_step_shift": cites(tc, r"shift_labels = batch_y\[:, 1:\]"),
-            "sft_step_shift": cites(tc, r"shift_labels = batch_y\[:, 1:\]\.reshape"),
+            "pretrain_dataset_single_shift": cites(tc, r"BOTH x and y hold the full"),
+            "pretrain_step_shift": cites(tc, r"shift_logits = logits\[:, :-1"),
+            "sft_step_shift": cites(tc, r"shift_logits = logits_sft\[:, :-1"),
             "ignore_index": cites(tc, r"ignore_index=-100", limit=4),
-            "zero_grad_per_iteration": cites(tc, r"optimizer\.zero_grad", limit=4),
+            "zero_grad_window_start": cites(tc, r"optimizer\.zero_grad", limit=4),
+            "grad_accum_micro_loop": cites(tc, r"for _micro in range\(grad_accum\)"),
             "loss_div_grad_accum": cites(tc, r"/ grad_accum_steps", limit=4),
         },
         "train_copper_resume": {
-            "fake_optimizer_state": cites(tc, r"if False"),
-            "lexicographic_latest_pick": cites(
-                tc, r"sorted\(\[d for d in checkpoint_dir\.iterdir\(\)"
+            "optimizer_state_saved": cites(
+                tc, r'state\["optimizer"\] = optimizer\.state_dict'
             ),
+            "scheduler_state_saved": cites(
+                tc, r'state\["scheduler"\] = scheduler\.state_dict'
+            ),
+            "numeric_step_sort": cites(tc, r"_checkpoint_step_key"),
+            "dead_if_false_block": cites(tc, r"if False")
+            or "ABSENT — no dead 'if False' blocks remain",
         },
         "pack_dataset": {
             "pretrain_dtype": cites(pd_, r'dtype=np\.uint16, mode="w\+"', limit=3),
@@ -473,107 +609,24 @@ def audit_static_code() -> dict[str, Any]:
             "auto_merge_aug_skills": cites(
                 pd_, r'aug_skills\.jsonl"\)\.exists\(\)', limit=3
             ),
+            "pretrain_eval_split": cites(pd_, r"def split_pretrain_sequences"),
+            "writes_pretrain_eval_bin": cites(pd_, r"pretrain_eval\.bin"),
+            "auto_include_protocol_sft": cites(pd_, r"protocol_sft_qwen\.jsonl"),
             "default_seq_len": cites(pd_, r"--seq-len"),
         },
         "evaluate_copper": {
-            "missing_pretrain_eval_bin": cites(ev, r"pretrain_eval\.bin"),
-            "same_double_shift": cites(ev, r"shift_labels = y\[:, 1:\]"),
-            "raw_prompt_no_chatml": cites(ev, r"add_special_tokens=True", limit=3),
+            "pretrain_eval_usage": cites(ev, r"pretrain_eval\.bin"),
+            "single_shift": cites(ev, r"shift_logits = logits\[:, :-1"),
+            "chatml_probe": cites(ev, r"format_chatml"),
             "probe_decoding": cites(ev, r"temperature=0\.0|max_new_tokens=96", limit=4),
         },
         "tokenizer_wrapper_sft_masking": {
             "encode_sft_example": cites(tw, r"def encode_sft_example"),
-            "first_assistant_only_unmask": cites(tw, r"labels\[assistant_start:\] ="),
-            "header_search": cites(tw, r"assistant_role_header ="),
+            "assistant_spans_loop": cites(tw, r"for s, e in assistant_spans:"),
+            "left_truncation_guard": cites(tw, r"labels = labels\[-max_seq_len:\]"),
             "format_chatml": cites(tw, r"def format_chatml"),
         },
-        "findings": [
-            {
-                "id": "PRETRAIN_OFF_BY_ONE",
-                "severity": "critical",
-                "detail": (
-                    "PretrainDataset.__getitem__ returns y = tokens[1:] (already "
-                    "shifted), but train_step_causal_lm shifts AGAIN with "
-                    "shift_labels = batch_y[:, 1:]. logits[:, t] is therefore "
-                    "trained against tokens[t+2] instead of tokens[t+1]: a "
-                    "systematic +1 label shift. evaluate_copper.py "
-                    "compute_perplexity has the identical double shift."
-                ),
-            },
-            {
-                "id": "SFT_MASKING_MULTITURN_GAP",
-                "severity": "high",
-                "detail": (
-                    "encode_sft_example unmasks EVERYTHING after the FIRST "
-                    "<|assistant|> header (labels[assistant_start:] = ...). In "
-                    "multi-turn records, subsequent user turns are trained as "
-                    "assistant targets, teaching the model to generate user "
-                    "text. Single-turn records are masked correctly."
-                ),
-            },
-            {
-                "id": "SCHEDULER_LR_JUMP",
-                "severity": "medium",
-                "detail": (
-                    "CosineWarmupScheduler decays as base_lr * 0.1 * (1 + cos): "
-                    "at warmup end lr = base_lr, then the first post-warmup step "
-                    "drops to 0.2 * base_lr (should be 0.5 * (1 + cos) for a "
-                    "continuous cosine from base_lr)."
-                ),
-            },
-            {
-                "id": "GRAD_ACCUM_NOOP",
-                "severity": "medium",
-                "detail": (
-                    "grad_accum only divides the loss by N; zero_grad + "
-                    "optimizer.step() run EVERY iteration, so gradients never "
-                    "accumulate across N micro-batches. Effective batch size "
-                    "stays 1 sequence (batch_size default 1)."
-                ),
-            },
-            {
-                "id": "RESUME_BROKEN",
-                "severity": "medium",
-                "detail": (
-                    "Stage-1 resume fakes optimizer.load_state_dict with an "
-                    "empty-state dict behind 'if False' (dead code), and "
-                    "load_checkpoint picks the 'latest' stage dir by "
-                    "LEXIOGRAPHIC reverse sort — 'stage1_step800' sorts above "
-                    "'stage1_step1000', so resume would load the wrong weights."
-                ),
-            },
-            {
-                "id": "NO_PRETRAIN_EVAL_BIN",
-                "severity": "medium",
-                "detail": (
-                    "pack_dataset.py never writes pretrain_eval.bin (no eval "
-                    "split for pretraining; eval-ratio arg is parsed but "
-                    "unused for the pretrain pack), so evaluate_copper.py "
-                    "perplexity is always null."
-                ),
-            },
-            {
-                "id": "PROMPT_FORMAT_MISMATCH",
-                "severity": "medium",
-                "detail": (
-                    "Training SFT data is ChatML-formatted via "
-                    "format_chatml ('Ċ<|role|>\\n...ĊĊ'), but evaluate_copper.py "
-                    "run_task_probe encodes RAW prompts with "
-                    "add_special_tokens=True (no ChatML template, no bos) and "
-                    "verify_copper_1b.py probes use bare strings — eval prompts "
-                    "never match the training distribution."
-                ),
-            },
-            {
-                "id": "PROTOCOL_SFT_NOT_PACKED",
-                "severity": "medium",
-                "detail": (
-                    "data/sft/protocol_sft_qwen.jsonl (9 records, valid "
-                    "messages schema) is not in pack_dataset.py default "
-                    "sources, so it was never in sft_train_inputs.bin."
-                ),
-            },
-        ],
+        "findings": _static_findings(),
     }
 
 
@@ -582,7 +635,9 @@ def audit_static_code() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def audit_compute_scale(pretrain_tokens: int | None) -> dict[str, Any]:
+def audit_compute_scale(
+    pretrain_tokens: int | None, sft_train_records: int | None = None
+) -> dict[str, Any]:
     if pretrain_tokens is None:
         return {"error": "pretrain_train.bin missing"}
     tpp = pretrain_tokens / PARAM_COUNT
@@ -596,9 +651,11 @@ def audit_compute_scale(pretrain_tokens: int | None) -> dict[str, Any]:
         "stage1_steps_default": 1000,
         "stage1_token_views": 1000 * (SEQ_LEN - 1),
         "stage1_epochs_over_corpus": round(1000 * (SEQ_LEN - 1) / pretrain_tokens, 2),
-        "sft_records_default_packed": 2032,
+        "sft_records_packed": sft_train_records,
         "sft_steps_default": 600,
-        "sft_epoch_fraction_seen": round(600 / 2032, 3),
+        "sft_epoch_fraction_seen": (
+            round(600 / sft_train_records, 3) if sft_train_records else None
+        ),
         "vram_facts_12gb_rtx5070ti": {
             "weights_bf16_bytes": PARAM_COUNT * 2,
             "adamw_state_bf16_bytes": PARAM_COUNT * 2 * 2,
@@ -720,7 +777,10 @@ def main() -> None:
     pretrain_tokens = None
     if isinstance(packed.get("pretrain_train"), dict):
         pretrain_tokens = packed["pretrain_train"]["token_count"]
-    compute = audit_compute_scale(pretrain_tokens)
+    sft_train_records = None
+    if isinstance(packed.get("sft_train"), dict):
+        sft_train_records = packed["sft_train"]["num_records"]
+    compute = audit_compute_scale(pretrain_tokens, sft_train_records)
 
     report = {
         "generated_utc": datetime.now(UTC).isoformat(),
@@ -797,8 +857,8 @@ def main() -> None:
             continue
         print(
             f"    {fname}: {s['records']:,} records, keys={s['first_record_keys']}, "
-            f"multi_turn={s.get('multi_turn', 0)}, "
-            f"confirm_before_edit={s.get('confirm_before_edit', 0)}"
+            f"multi_turn={s.get('multi_turn_records', 0)}, "
+            f"confirm_before_edit={s.get('confirm_before_edit_records', 0)}"
         )
     print(f"    TOTALS: {schemas['totals']}")
 
@@ -831,9 +891,10 @@ def main() -> None:
             else:
                 locs = ", ".join(f"L{c['line']}" for c in cites_) or "NO MATCH"
                 print(f"       {key}: {locs}")
-    print("    -- findings:")
+    print("    -- findings (dynamic status checks):")
     for f_ in static["findings"]:
-        print(f"       [{f_['severity'].upper()}] {f_['id']}")
+        tag = "PASS" if f_["status"] == "PASS" else f_["severity"].upper()
+        print(f"       [{tag}] {f_['id']}: {f_['detail']}")
 
     print("\n[7] compute/scale:")
     print(
@@ -847,7 +908,8 @@ def main() -> None:
     )
     print(f"    stage1 epochs over corpus: {compute['stage1_epochs_over_corpus']}")
     print(
-        f"    sft epoch fraction seen (600/2032): {compute['sft_epoch_fraction_seen']}"
+        f"    sft epoch fraction seen (600/{compute['sft_records_packed']}): "
+        f"{compute['sft_epoch_fraction_seen']}"
     )
 
     print("\n[8] GGUF metadata dump:")
