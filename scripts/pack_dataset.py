@@ -109,6 +109,49 @@ def pack_pretrain(
     return flat, meta
 
 
+def split_pretrain_sequences(
+    flat_tokens: np.ndarray,
+    seq_len: int,
+    eval_ratio: float,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Deterministically split packed pretrain tokens into train/eval chunks.
+
+    Sequences are split sequentially (no RNG, fully reproducible). When at
+    least two full sequences exist, the last ``max(1, int(num_sequences * eval_ratio))``
+    sequences are held out for validation (``pretrain_eval.bin``) so
+    ``evaluate_copper.py`` computes real validation perplexity. With fewer
+    than two sequences there is a clean fallback: everything goes to train
+    and no eval array is emitted.
+
+    Returns:
+        (train_tokens, eval_tokens, split_meta) where split_meta records
+        ``train_sequences`` and ``eval_sequences`` counts.
+    """
+    total = int(flat_tokens.size)
+    num_sequences = total // seq_len
+    if num_sequences == 0:
+        empty = flat_tokens[:0]
+        return empty, empty, {"train_sequences": 0, "eval_sequences": 0}
+    if num_sequences < 2:
+        return (
+            flat_tokens[:total],
+            flat_tokens[:0],
+            {"train_sequences": num_sequences, "eval_sequences": 0},
+        )
+    n_eval = max(1, int(num_sequences * eval_ratio))
+    n_train = num_sequences - n_eval
+    if n_train < 1:
+        # Keep at least one training sequence.
+        n_eval = num_sequences - 1
+        n_train = 1
+    train_end = n_train * seq_len
+    return (
+        flat_tokens[:train_end],
+        flat_tokens[train_end:],
+        {"train_sequences": n_train, "eval_sequences": n_eval},
+    )
+
+
 def pack_sft(
     jsonl_path: str,
     tokenizer,
@@ -256,19 +299,44 @@ def main() -> None:
 
     if all_texts:
         flat_tokens, pretrain_meta = pack_pretrain(all_texts, tokenizer, args.seq_len)
+        train_tokens, eval_tokens, split_meta = split_pretrain_sequences(
+            flat_tokens, args.seq_len, args.eval_ratio
+        )
+
         out_path = out_dir / "pretrain_train.bin"
         np.memmap(
-            out_path, dtype=np.uint16, mode="w+", shape=(len(flat_tokens),)
+            out_path, dtype=np.uint16, mode="w+", shape=(len(train_tokens),)
         ).setflags(write=True)
-        mm = np.memmap(out_path, dtype=np.uint16, mode="r+", shape=(len(flat_tokens),))
-        mm[:] = flat_tokens
+        mm = np.memmap(out_path, dtype=np.uint16, mode="r+", shape=(len(train_tokens),))
+        mm[:] = train_tokens
         del mm
 
+        # Deterministic pretrain eval split so evaluate_copper.py can compute
+        # real validation perplexity (previously pretrain_eval.bin never existed).
+        if eval_tokens.size > 0:
+            eval_path = out_dir / "pretrain_eval.bin"
+            mm = np.memmap(
+                eval_path, dtype=np.uint16, mode="w+", shape=(len(eval_tokens),)
+            )
+            mm[:] = eval_tokens
+            del mm
+            print(
+                f"Pretrain eval split: {split_meta['eval_sequences']} sequences -> pretrain_eval.bin"
+            )
+
+        pretrain_meta.update(
+            {
+                "train_sequences": split_meta["train_sequences"],
+                "eval_sequences": split_meta["eval_sequences"],
+                "eval_ratio": args.eval_ratio,
+            }
+        )
         with open(out_dir / "pretrain_meta.json", "w", encoding="utf-8") as f:
             json.dump(pretrain_meta, f, indent=2)
         print(
-            f"Pretrain packed: {len(flat_tokens):,} tokens, "
-            f"{pretrain_meta['num_sequences']} sequences -> pretrain_train.bin"
+            f"Pretrain packed: {len(train_tokens):,} train tokens, "
+            f"{split_meta['train_sequences']} train sequences + "
+            f"{split_meta['eval_sequences']} eval sequences -> pretrain_train.bin"
         )
 
     # --- SFT pack (train) with optional extra JSONL merge ---
@@ -291,6 +359,18 @@ def main() -> None:
                 print(
                     "Auto-including data/distill/aug_skills.jsonl (--no-extra-sft to disable)"
                 )
+
+            # Auto-include the multi-turn protocol SFT seed file when present so
+            # confirm-before-edit dialogues are never silently left behind.
+            protocol_path = Path("data/sft/protocol_sft_qwen.jsonl")
+            if protocol_path.exists():
+                sft_sources.append(str(protocol_path))
+                print(
+                    "Auto-including data/sft/protocol_sft_qwen.jsonl (--no-extra-sft to disable)"
+                )
+
+        # Deduplicate source paths while preserving order
+        sft_sources = list(dict.fromkeys(sft_sources))
 
         # Pack each source and concatenate into combined arrays
         all_inputs: list[np.ndarray] = []

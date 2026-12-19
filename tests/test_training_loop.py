@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import sys
@@ -426,3 +427,209 @@ class TestCUDA:
         import torch
 
         assert torch.cuda.is_available()
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 32: single-shift, scheduler continuity, real grad accumulation,
+# and numeric-step checkpoint resume
+# ---------------------------------------------------------------------------
+
+
+def _tiny_pretrain_cfg():
+    """Tiny CopperConfig shared by the Sub-Prompt 32 training tests."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+    from model import CopperConfig
+
+    return CopperConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=8,
+    )
+
+
+class TestPretrainSingleShift:
+    """Verify the single-shift convention: logits[t] must predict tokens[t+1]."""
+
+    @staticmethod
+    def _next_token_oracle(vocab_size: int):
+        import torch
+
+        class NextTokenOracle(torch.nn.Module):
+            """Stub whose logits strongly predict input_ids[:, t+1] at position t."""
+
+            def __init__(self):
+                super().__init__()
+                self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, input_ids):
+                targets = torch.cat([input_ids[:, 1:], input_ids[:, :1]], dim=1)
+                logits = torch.full(
+                    (*input_ids.shape, vocab_size), -50.0, device=input_ids.device
+                )
+                logits = logits.scatter(-1, targets.unsqueeze(-1), 50.0)
+                # Route through a parameter so the output carries a grad_fn
+                # (train_step_causal_lm calls loss.backward()).
+                return {"logits": logits + self.dummy * 0.0}
+
+        return NextTokenOracle()
+
+    def test_train_step_loss_near_zero_on_perfect_predictor(self):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import train_step_causal_lm
+
+        model = self._next_token_oracle(16)
+        opt = torch.optim.AdamW(model.parameters(), lr=0.0)
+        seq = [5, 6, 7, 8, 9]
+        x = torch.tensor([seq])
+        y = torch.tensor([seq])  # unshifted full sequence (new convention)
+        loss = train_step_causal_lm(model, x, y, opt, 1)
+        assert loss < 0.01, f"Expected near-zero loss for t -> t+1, got {loss}"
+
+    def test_double_shift_labels_yield_high_loss(self):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import train_step_causal_lm
+
+        model = self._next_token_oracle(16)
+        opt = torch.optim.AdamW(model.parameters(), lr=0.0)
+        seq = [5, 6, 7, 8, 9]
+        x = torch.tensor([seq])
+        # Old buggy double-shift convention would train t -> t+2:
+        # y[:, 1:] would then be [7, 8, 9, 0, 0] instead of [6, 7, 8, 9].
+        y_double_shift = torch.tensor([[7, 8, 9, 0, 0]])
+        loss = train_step_causal_lm(model, x, y_double_shift, opt, 1)
+        assert loss > 5.0, f"Expected high loss for t -> t+2 labels, got {loss}"
+
+
+class TestSchedulerContinuity:
+    """Cosine LR must transition smoothly at warmup end (no 1.0 -> 0.2 jump)."""
+
+    def test_lr_continuous_and_decays_to_min_ratio(self):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import CosineWarmupScheduler
+
+        param = torch.nn.Parameter(torch.zeros(2))
+        opt = torch.optim.AdamW([param], lr=1e-3)
+        sched = CosineWarmupScheduler(opt, total_steps=100, warmup_steps=10)
+
+        lrs = []
+        for s in range(101):
+            sched.step(s)
+            lrs.append(opt.param_groups[0]["lr"])
+
+        # Warmup ramp: step 0 -> base/10, last warmup step -> base_lr
+        assert abs(lrs[0] - 1e-4) < 1e-9
+        assert abs(lrs[9] - 1e-3) < 1e-9
+        # No discontinuous jump: first decay step equals base_lr (progress=0).
+        # Old code dropped straight to 0.2 * base_lr here.
+        assert abs(lrs[10] - 1e-3) < 1e-9
+        # Monotone non-increasing after warmup
+        for a, b in itertools.pairwise(lrs[10:]):
+            assert b <= a + 1e-12, f"LR not monotone: {a} -> {b}"
+        # LR at total_steps (progress = 1.0) reaches min_lr_ratio * base_lr
+        assert abs(lrs[-1] - 1e-4) < 1e-9
+
+    def test_scheduler_state_roundtrip(self):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import CosineWarmupScheduler
+
+        p1 = torch.nn.Parameter(torch.zeros(1))
+        opt1 = torch.optim.AdamW([p1], lr=1e-3)
+        sched1 = CosineWarmupScheduler(opt1, total_steps=50, warmup_steps=5)
+        sched1.step(0)
+        sched1.step(1)
+        state = sched1.state_dict()
+
+        p2 = torch.nn.Parameter(torch.zeros(1))
+        opt2 = torch.optim.AdamW([p2], lr=1e-3)
+        sched2 = CosineWarmupScheduler(opt2, total_steps=50, warmup_steps=5)
+        sched2.load_state_dict(state)
+        assert opt2.param_groups[0]["lr"] == pytest.approx(opt1.param_groups[0]["lr"])
+
+
+class TestGradientAccumulationEquivalence:
+    """grad_accum micro-steps must produce the same update as one large batch."""
+
+    def test_grad_accum_matches_single_batch(self, tmp_path):
+        import numpy as np
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+        from train_copper import run_stage_pretrain
+
+        from model import CopperForCausalLM
+
+        cfg = _tiny_pretrain_cfg()
+        seq_len = 8
+        n_seqs = 8
+        rng = np.random.default_rng(0)
+        tokens = rng.integers(1, 64, size=seq_len * n_seqs).astype(np.uint16)
+        packed = tmp_path / "packed"
+        packed.mkdir()
+        tokens.tofile(str(packed / "pretrain_train.bin"))
+
+        def run_once(batch_size: int, grad_accum: int) -> dict:
+            torch.manual_seed(123)
+            model = CopperForCausalLM(cfg)
+            ckpt_dir = tmp_path / f"ckpt_b{batch_size}_g{grad_accum}"
+            run_stage_pretrain(
+                model,
+                packed,
+                ckpt_dir,
+                steps=1,
+                batch_size=batch_size,
+                grad_accum=grad_accum,
+                lr=1e-3,
+                seq_len=seq_len,
+            )
+            return {k: v.detach().clone() for k, v in model.named_parameters()}
+
+        params_a = run_once(4, 1)
+        params_b = run_once(1, 4)
+        for name in params_a:
+            assert torch.allclose(params_a[name], params_b[name], atol=1e-5), (
+                f"Parameter {name} differs between batch=4/accum=1 and "
+                f"batch=1/accum=4"
+            )
+
+
+class TestNumericCheckpointResume:
+    """Latest checkpoint must be selected by numeric step, not lexicographic."""
+
+    def test_load_checkpoint_prefers_step1000_over_step800(self, tmp_path):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+        from train_copper import load_checkpoint
+
+        from model import CopperForCausalLM
+
+        cfg = _tiny_pretrain_cfg()
+        model = CopperForCausalLM(cfg)
+        for step in (800, 1000):
+            d = tmp_path / f"stage1_step{step}"
+            d.mkdir()
+            model.save_pretrained(d)
+            torch.save(
+                {"step": step, "optimizer": {"param_groups": []}},
+                d / "trainer_state.pt",
+            )
+
+        _loaded, state = load_checkpoint(tmp_path, device="cpu", dtype=torch.float32)
+        # Lexicographic order would pick stage1_step800 ("8" > "1");
+        # numeric ordering must pick step 1000.
+        assert state["step"] == 1000
+        assert "optimizer" in state

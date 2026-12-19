@@ -50,8 +50,12 @@ class PretrainDataset(torch.utils.data.Dataset):
         start = idx * self.seq_len
         end = start + self.seq_len
         tokens = self.tokens[start:end]
-        x = torch.from_numpy(tokens[:-1]).long()
-        y = torch.from_numpy(tokens[1:]).long()
+        # Convention: BOTH x and y hold the full seq_len tokens (unshifted).
+        # compute_perplexity applies the single causal shift exactly once
+        # (logits[:, :-1] vs y[:, 1:]); pre-shifting here caused a double
+        # shift and inflated reported perplexity.
+        x = torch.from_numpy(tokens).long()
+        y = torch.from_numpy(tokens).long()
         return x, y
 
 
@@ -79,7 +83,12 @@ class SFTDataset(torch.utils.data.Dataset):
 
 
 def compute_perplexity(model, data_path: Path, seq_len: int = 2048) -> float | None:
-    """Compute validation perplexity on packed pretrain eval bin."""
+    """Compute validation perplexity on packed pretrain eval bin.
+
+    Single-shift convention: the dataset yields full unshifted sequences and
+    the shift ``logits[:, :-1]`` vs ``y[:, 1:]`` is applied exactly once here,
+    so perplexity equals exp(mean next-token cross-entropy).
+    """
     if not data_path.exists():
         return None
 
@@ -198,11 +207,34 @@ def run_task_probe(model, tokenizer_cfg_path: Path) -> dict[str, bool]:
         "| Widget A | 5 | $12.00 |\n"
     )
 
+    # ChatML prompt wrapper matching SFT training format
+    # (CopperTokenizer.format_chatml convention): render the probe as a user
+    # turn followed by the assistant role header so the model continues
+    # in-distribution. Falls back to the raw template if the production
+    # tokenizer wrapper cannot be loaded.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+        from tokenizer_wrapper import CopperTokenizer
+
+        _ct = CopperTokenizer(str(tokenizer_cfg_path))
+
+        def _chatml_prompt(text: str) -> str:
+            rendered = _ct.format_chatml([{"role": "user", "content": text}])
+            # format_chatml appends the end-of-turn suffix; swap it for the
+            # assistant header so generation continues the assistant turn.
+            return rendered[: -len("\u010c\u010c")] + "\u010a<|assistant|>\n"
+
+    except Exception:  # noqa: BLE001 - production tokenizer unavailable
+
+        def _chatml_prompt(text: str) -> str:
+            return "\u010a<|user|>\n" + text + "\u010a<|assistant|>\n"
+
     probes = {}
 
     def run_probe(text, task_name):
         """Run a single probe with OOB token check and CUDA error handling."""
-        ids = tok.encode(text[:250], add_special_tokens=True).ids
+        prompt = _chatml_prompt(text[:250])
+        ids = tok.encode(prompt, add_special_tokens=False).ids
         if hasattr(model.config, "vocab_size") and any(
             i >= model.config.vocab_size for i in ids
         ):

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -78,8 +79,12 @@ class PretrainDataset(torch.utils.data.Dataset):
         start = idx * self.seq_len
         end = start + self.seq_len
         tokens = self.tokens[start:end]
-        x = torch.from_numpy(tokens[:-1]).long()
-        y = torch.from_numpy(tokens[1:]).long()
+        # Convention: BOTH x and y hold the full seq_len tokens (unshifted).
+        # The loss function applies the single causal shift exactly once
+        # (logits[:, :-1] vs y[:, 1:]), so logits[t] is trained to predict
+        # tokens[t + 1]. Pre-shifting here caused a double shift (t -> t+2).
+        x = torch.from_numpy(tokens).long()
+        y = torch.from_numpy(tokens).long()
         return x, y
 
 
@@ -109,24 +114,62 @@ class SFTDataset(torch.utils.data.Dataset):
 
 
 class CosineWarmupScheduler:
-    """Cosine decay with linear warmup over warmup_steps."""
+    """Cosine decay with linear warmup over warmup_steps.
 
-    def __init__(self, optimizer, total_steps: int, warmup_steps: int):
+    LR ramps linearly from ``base_lr / warmup_steps`` up to ``base_lr``
+    during warmup, then decays CONTINUOUSLY from ``base_lr`` down to
+    ``min_lr_ratio * base_lr`` along the cosine curve
+    ``min_lr_ratio + 0.5 * (1 - min_lr_ratio) * (1 + cos(pi * progress))``.
+    There is no discontinuous jump at the warmup/decay boundary (the old
+    ``0.1 * (1 + cos(...))`` form dropped LR from 1.0*base_lr straight to
+    0.2*base_lr at warmup end).
+    """
+
+    def __init__(
+        self, optimizer, total_steps: int, warmup_steps: int, min_lr_ratio: float = 0.1
+    ):
         self.optimizer = optimizer
         self.total_steps = total_steps
         self.warmup_steps = warmup_steps
+        self.min_lr_ratio = min_lr_ratio
         self.base_lr = optimizer.param_groups[0]["lr"]
+        self.last_step = -1
 
     def step(self, current_step: int) -> None:
+        self.last_step = current_step
         if current_step < self.warmup_steps:
             lr = self.base_lr * (current_step + 1) / self.warmup_steps
         else:
             progress = (current_step - self.warmup_steps) / max(
                 1, self.total_steps - self.warmup_steps
             )
-            lr = self.base_lr * 0.1 * (1 + math.cos(math.pi * progress)) / 1
+            progress = min(1.0, max(0.0, progress))
+            lr = self.base_lr * (
+                self.min_lr_ratio
+                + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+            )
         for pg in self.optimizer.param_groups:
             pg["lr"] = lr
+
+    def state_dict(self) -> dict:
+        """Serializable state for checkpoint resume."""
+        return {
+            "total_steps": self.total_steps,
+            "warmup_steps": self.warmup_steps,
+            "min_lr_ratio": self.min_lr_ratio,
+            "base_lr": self.base_lr,
+            "last_step": self.last_step,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore state from a checkpoint and re-apply the last LR."""
+        self.total_steps = state.get("total_steps", self.total_steps)
+        self.warmup_steps = state.get("warmup_steps", self.warmup_steps)
+        self.min_lr_ratio = state.get("min_lr_ratio", self.min_lr_ratio)
+        self.base_lr = state.get("base_lr", self.base_lr)
+        last = state.get("last_step", -1)
+        if last is not None and last >= 0:
+            self.step(int(last))
 
 
 # ---------------------------------------------------------------------------
@@ -140,8 +183,15 @@ def save_checkpoint(
     stage: str,
     global_step: int,
     loss: float | None = None,
+    optimizer: torch.optim.Optimizer | None = None,
+    scheduler: CosineWarmupScheduler | None = None,
 ) -> None:
-    """Save model weights and trainer state."""
+    """Save model weights and trainer state.
+
+    When *optimizer* / *scheduler* are provided, their state dicts are stored
+    inside ``trainer_state.pt`` so ``--resume`` can restore true training
+    state (previously only the step count and loss were persisted).
+    """
     ckpt_path = checkpoint_dir / f"stage{stage}_step{global_step}"
     ckpt_path.mkdir(parents=True, exist_ok=True)
 
@@ -149,8 +199,18 @@ def save_checkpoint(
     model.save_pretrained(ckpt_path)
 
     # Save trainer state
-    state = {"step": global_step, "loss": loss}
+    state: dict = {"step": global_step, "loss": loss}
+    if optimizer is not None:
+        state["optimizer"] = optimizer.state_dict()
+    if scheduler is not None:
+        state["scheduler"] = scheduler.state_dict()
     torch.save(state, ckpt_path / "trainer_state.pt")
+
+
+def _checkpoint_step_key(directory: Path) -> int:
+    """Numeric step extracted from a checkpoint directory name (e.g. step1000)."""
+    match = re.search(r"step(\d+)", directory.name)
+    return int(match.group(1)) if match else -1
 
 
 def load_checkpoint(
@@ -158,9 +218,18 @@ def load_checkpoint(
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[CopperForCausalLM, dict]:
-    """Load model and trainer state from a checkpoint directory."""
-    # Find latest stage dir
-    stages = sorted([d for d in checkpoint_dir.iterdir() if d.is_dir()], reverse=True)
+    """Load model and trainer state from a checkpoint directory.
+
+    Checkpoint subdirectories are ordered by their NUMERIC step integer
+    (``stage1_step1000`` > ``stage1_step800``); plain lexicographic ordering
+    used to select ``stage1_step800`` over ``stage1_step1000``.
+    """
+    # Find latest stage dir by numeric step
+    stages = sorted(
+        [d for d in checkpoint_dir.iterdir() if d.is_dir()],
+        key=_checkpoint_step_key,
+        reverse=True,
+    )
     if not stages:
         raise FileNotFoundError(f"No checkpoints found in {checkpoint_dir}")
 
@@ -176,7 +245,13 @@ def load_checkpoint(
 
 
 def train_step_causal_lm(model, batch_x, batch_y, optimizer, grad_accum_steps):
-    """Single training step for causal LM pretraining."""
+    """Single training step for causal LM pretraining.
+
+    Single-shift convention: *batch_x* and *batch_y* hold the SAME full
+    sequence of length ``seq_len`` (see :class:`PretrainDataset`). The shift
+    is applied exactly once here: ``logits[:, :-1]`` predicts
+    ``batch_y[:, 1:]``, i.e. position *t* is trained to predict token *t+1*.
+    """
     logits = model(input_ids=batch_x)["logits"]
     shift_logits = logits[:, :-1, :].reshape(-1, logits.size(-1))
     shift_labels = batch_y[:, 1:].reshape(-1)
@@ -201,10 +276,9 @@ def train_step_sft(model, batch_x, batch_y, optimizer, grad_accum_steps):
     valid_mask = shift_labels != -100
 
     if not valid_mask.any():
-        # No valid labels — use a zero tensor that still supports backward.
-        loss_val = (
-            model(input_ids=batch_x)["logits"][:, -1, :].sum() * 0.0 / grad_accum_steps
-        )
+        # No valid labels — reuse the forward pass we already computed with a
+        # zero loss that still supports backward (no second forward pass).
+        loss_val = logits_sft[:, -1, :].sum() * 0.0 / grad_accum_steps
     else:
         loss_val = (
             F.cross_entropy(
@@ -233,7 +307,13 @@ def run_stage_pretrain(
     seq_len: int = 2048,
     resume_from: str | None = None,
 ) -> dict:
-    """Run Stage 1 causal LM pretraining."""
+    """Run Stage 1 causal LM pretraining.
+
+    ``steps`` counts OPTIMIZER steps; each optimizer step consumes
+    ``grad_accum`` micro-batches whose gradients are truly accumulated
+    (zero_grad at window start, loss divided by ``grad_accum`` inside the
+    train step, clip + optimizer.step once per window).
+    """
     device = next(model.parameters()).device
     print(f"\n{'='*60}")
     print("STAGE 1: Causal LM Pretraining")
@@ -257,13 +337,14 @@ def run_stage_pretrain(
     if resume_from:
         saved_model, state = load_checkpoint(Path(resume_from), device=str(device))
         model.load_state_dict(saved_model.state_dict())
-        optimizer.load_state_dict(
-            torch.load(
-                Path(resume_from) / "stage1" / "trainer_state.pt", weights_only=False
-            )
-            if False
-            else {"param_groups": optimizer.param_groups, "state": {}}
-        )
+        # Restore true optimizer / scheduler state when the checkpoint has it
+        # (older checkpoints without these keys simply keep fresh state).
+        opt_state = state.get("optimizer")
+        if opt_state:
+            optimizer.load_state_dict(opt_state)
+        sched_state = state.get("scheduler")
+        if sched_state:
+            scheduler.load_state_dict(sched_state)
         start_step = state.get("step", 0)
         print(f"Resumed from step {start_step}")
 
@@ -284,36 +365,46 @@ def run_stage_pretrain(
                 f"Token ID out of range [0, {vocab_size}): " f"min={mn}, max={mx}"
             )
 
+    data_loader_iter = iter(dataloader)
     pbar = tqdm(range(steps), desc="Pretrain", initial=start_step)
     for _ in pbar:
-        try:
-            batch_x, batch_y = next(data_loader_iter)
-        except (NameError, StopIteration):
-            data_loader_iter = iter(dataloader)
-            batch_x, batch_y = next(data_loader_iter)
-
-        # CPU bounds check before transferring to CUDA
-        _validate_tokens(batch_x)
-
+        # One optimizer step per outer iteration, accumulating gradients
+        # across `grad_accum` micro-batches (each micro-loss is divided by
+        # grad_accum inside train_step_causal_lm).
         optimizer.zero_grad(set_to_none=True)
-        loss_val = train_step_causal_lm(
-            model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
-        )
-        running_loss += loss_val
+        accum_loss = 0.0
+        for _micro in range(grad_accum):
+            try:
+                batch_x, batch_y = next(data_loader_iter)
+            except StopIteration:
+                data_loader_iter = iter(dataloader)
+                batch_x, batch_y = next(data_loader_iter)
+
+            # CPU bounds check before transferring to CUDA
+            _validate_tokens(batch_x)
+
+            loss_val = train_step_causal_lm(
+                model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
+            )
+            accum_loss += loss_val
+        running_loss += accum_loss
 
         global_step += 1
         scheduler.step(global_step - 1)
 
-        # Gradient clipping
+        # Gradient clipping + optimizer update once per accumulation window
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        losses_recorded.append(loss_val)
+        losses_recorded.append(accum_loss)
         pbar.set_postfix(
-            {"loss": f"{loss_val:.4f}", "lr": f"{optimizer.param_groups[0]['lr']:.2e}"}
+            {
+                "loss": f"{accum_loss:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
+            }
         )
 
-        # Periodic checkpointing
+        # Periodic checkpointing (persists optimizer + scheduler state)
         if global_step % max(1, steps // 5) == 0 and not getattr(
             run_stage_pretrain, "_smoke", False
         ):
@@ -322,7 +413,9 @@ def run_stage_pretrain(
                 checkpoint_dir / "stage1_pretrain_latest",
                 1,
                 global_step,
-                loss_val,
+                accum_loss,
+                optimizer=optimizer,
+                scheduler=scheduler,
             )
 
         mem = torch.cuda.max_memory_allocated() / 1e9
@@ -350,7 +443,11 @@ def run_stage_sft(
     lr: float,
     resume_from: str | None = None,
 ) -> dict:
-    """Run Stage 2 SFT distillation."""
+    """Run Stage 2 SFT distillation.
+
+    ``steps`` counts OPTIMIZER steps; each optimizer step consumes
+    ``grad_accum`` micro-batches whose gradients are truly accumulated.
+    """
     device = next(model.parameters()).device
     print(f"\n{'='*60}")
     print("STAGE 2: Supervised Fine-Tuning (Teacher Distillation)")
@@ -377,6 +474,13 @@ def run_stage_sft(
         try:
             saved_model, state = load_checkpoint(ckpt_path, device=str(device))
             model.load_state_dict(saved_model.state_dict())
+            # Restore true optimizer / scheduler state when available.
+            opt_state = state.get("optimizer")
+            if opt_state:
+                optimizer.load_state_dict(opt_state)
+            sched_state = state.get("scheduler")
+            if sched_state:
+                scheduler.load_state_dict(sched_state)
             start_step = state.get("step", 0)
             print(f"Resumed from step {start_step}")
         except FileNotFoundError:
@@ -409,34 +513,49 @@ def run_stage_sft(
     data_loader_iter = iter(dataloader)
     pbar = tqdm(range(steps), desc="SFT", initial=start_step)
     for _ in pbar:
-        try:
-            batch_x, batch_y = next(data_loader_iter)
-        except StopIteration:
-            data_loader_iter = iter(dataloader)
-            batch_x, batch_y = next(data_loader_iter)
-
-        # CPU bounds check before transferring to CUDA (validate inputs only; labels may have -100)
-        _validate_tokens_sft(batch_x)
-
+        # One optimizer step per outer iteration, accumulating gradients
+        # across `grad_accum` micro-batches.
         optimizer.zero_grad(set_to_none=True)
-        loss_val = train_step_sft(
-            model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
-        )
+        accum_loss = 0.0
+        for _micro in range(grad_accum):
+            try:
+                batch_x, batch_y = next(data_loader_iter)
+            except StopIteration:
+                data_loader_iter = iter(dataloader)
+                batch_x, batch_y = next(data_loader_iter)
+
+            # CPU bounds check before transferring to CUDA (validate inputs only; labels may have -100)
+            _validate_tokens_sft(batch_x)
+
+            loss_val = train_step_sft(
+                model, batch_x.to(device), batch_y.to(device), optimizer, grad_accum
+            )
+            accum_loss += loss_val
+
         global_step += 1
         scheduler.step(global_step - 1)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        losses_recorded.append(loss_val)
+        losses_recorded.append(accum_loss)
         pbar.set_postfix(
-            {"loss": f"{loss_val:.4f}", "lr": f"{optimizer.param_groups[0]['lr']:.2e}"}
+            {
+                "loss": f"{accum_loss:.4f}",
+                "lr": f"{optimizer.param_groups[0]['lr']:.2e}",
+            }
         )
 
         if global_step % max(1, steps // 5) == 0 and not getattr(
             run_stage_sft, "_smoke", False
         ):
             save_checkpoint(
-                model, checkpoint_dir / "stage2_sft_latest", 2, global_step, loss_val
+                model,
+                checkpoint_dir / "stage2_sft_latest",
+                2,
+                global_step,
+                accum_loss,
+                optimizer=optimizer,
+                scheduler=scheduler,
             )
 
         mem = torch.cuda.max_memory_allocated() / 1e9

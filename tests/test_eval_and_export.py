@@ -733,3 +733,57 @@ class TestGGUFV3SpecCompliance:
         total = sum(t.numel() for t in tensors.values())
         assert total == self.expected_params
         assert all(bool(_torch.isfinite(t).all()) for t in tensors.values())
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 32: evaluate_copper single-shift perplexity verification
+# ---------------------------------------------------------------------------
+
+
+class TestEvaluatePerplexitySingleShift:
+    """compute_perplexity must score logits[t] -> tokens[t+1] exactly once."""
+
+    def test_dataset_returns_full_unshifted_tokens(self, tmp_path):
+        """PretrainDataset yields identical full-length x and y (unshifted)."""
+        import numpy as np
+        import torch
+
+        from scripts.evaluate_copper import PretrainDataset
+
+        seq = list(range(10, 20))
+        p = tmp_path / "toks.bin"
+        np.array(seq, dtype=np.uint16).tofile(str(p))
+        ds = PretrainDataset(p, seq_len=10)
+        x, y = ds[0]
+        assert torch.equal(x, y)
+        assert x.tolist() == seq
+        assert y.tolist() == seq
+
+    def test_perplexity_near_one_on_perfect_next_token_oracle(self, tmp_path):
+        """A perfect t -> t+1 predictor must yield perplexity ~= 1.0."""
+        import numpy as np
+        import torch
+
+        from scripts.evaluate_copper import compute_perplexity
+
+        class OracleConfig:
+            vocab_size = 16
+
+        class NextTokenOracle(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = torch.nn.Parameter(torch.zeros(1))
+                self.config = OracleConfig()
+
+            def forward(self, input_ids):
+                targets = torch.cat([input_ids[:, 1:], input_ids[:, :1]], dim=1)
+                logits = torch.full((*input_ids.shape, 16), -50.0)
+                logits = logits.scatter(-1, targets.unsqueeze(-1), 50.0)
+                return {"logits": logits}
+
+        seq = [5, 6, 7, 8, 9]
+        p = tmp_path / "eval.bin"
+        np.array(seq, dtype=np.uint16).tofile(str(p))
+        ppl = compute_perplexity(NextTokenOracle(), p, seq_len=5)
+        assert ppl is not None
+        assert ppl < 1.02, f"Expected perplexity ~1.0 for perfect predictor, got {ppl}"

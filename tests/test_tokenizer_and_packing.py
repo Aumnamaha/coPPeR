@@ -439,6 +439,188 @@ class TestSmokeFiles:
 
 
 # ---------------------------------------------------------------------------
+# Sub-Prompt 32: multi-turn SFT masking, left-truncation, eval split &
+# protocol SFT auto-inclusion
+# ---------------------------------------------------------------------------
+
+
+class TestMultiTurnSFTMasking:
+    """encode_sft_example must unmask ALL assistant turns (multi-turn safe)."""
+
+    def test_all_assistant_turns_unmasked(self, tokenizer) -> None:
+        messages = [
+            {"role": "system", "content": "SYSTEMRULES system guidance"},
+            {"role": "user", "content": "USERONEMARK first request"},
+            {"role": "assistant", "content": "ASSISTANTONEMARK first reply"},
+            {"role": "user", "content": "USERTWOMARK second request"},
+            {"role": "assistant", "content": "ASSISTANTTWOMARK second reply"},
+        ]
+        input_ids, labels = tokenizer.encode_sft_example(messages)
+        assert len(input_ids) == len(labels)
+
+        active_ids = [input_ids[i] for i, l in enumerate(labels) if l != -100]
+        assert len(active_ids) > 0, "No assistant labels were unmasked"
+
+        decoded_active = tokenizer.decode(active_ids)
+        decoded_all = tokenizer.decode(input_ids)
+
+        # Both assistant turns are trained...
+        assert "ASSISTANTONEMARK" in decoded_active
+        assert "ASSISTANTTWOMARK" in decoded_active
+        # ...while user and system turns stay masked (-100)
+        assert "USERONEMARK" not in decoded_active
+        assert "USERTWOMARK" not in decoded_active
+        assert "SYSTEMRULES" not in decoded_active
+        # All turns are present in the input sequence
+        assert "USERONEMARK" in decoded_all
+        assert "USERTWOMARK" in decoded_all
+
+    def test_long_user_context_keeps_assistant_labels(self, tokenizer) -> None:
+        """Left-truncation must preserve the final assistant turn (>0 labels)."""
+        long_doc = "# Report\n\n" + ("Revenue grew steadily across segments. " * 300)
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": long_doc + "\nList the bugs."},
+            {
+                "role": "assistant",
+                "content": "Found bugs: total mismatch and date typo.",
+            },
+        ]
+        input_ids, labels = tokenizer.encode_sft_example(messages, max_seq_len=512)
+        assert len(input_ids) <= 512
+        assert len(labels) == len(input_ids)
+        n_active = sum(1 for l in labels if l != -100)
+        assert n_active > 0, "All assistant labels were dropped by truncation"
+        active_ids = [input_ids[i] for i, l in enumerate(labels) if l != -100]
+        assert "bugs" in tokenizer.decode(active_ids)
+
+
+class TestPretrainEvalSplitAndProtocolInclusion:
+    """pack_dataset.py must emit pretrain_eval.bin and include protocol SFT."""
+
+    def test_split_pretrain_sequences_unit(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from pack_dataset import split_pretrain_sequences
+
+        flat = np.arange(20, dtype=np.uint16) % 100
+
+        # >= 2 sequences -> deterministic train/eval split
+        train, ev, meta = split_pretrain_sequences(flat, seq_len=10, eval_ratio=0.05)
+        assert meta == {"train_sequences": 1, "eval_sequences": 1}
+        assert train.size == 10
+        assert ev.size == 10
+
+        # < 2 sequences -> clean fallback, no eval array
+        train2, ev2, meta2 = split_pretrain_sequences(
+            flat[:10], seq_len=10, eval_ratio=0.05
+        )
+        assert meta2 == {"train_sequences": 1, "eval_sequences": 0}
+        assert train2.size == 10
+        assert ev2.size == 0
+
+    def test_pack_dataset_multiturn_record_nonzero_labels(self, tokenizer) -> None:
+        """A multi-turn record packed via pack_sft keeps valid assistant labels."""
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from pack_dataset import pack_sft
+
+        record = {
+            "messages": [
+                {"role": "system", "content": "SYSRULES."},
+                {"role": "user", "content": "USERFIRST request"},
+                {"role": "assistant", "content": "ASSISTFIRST reply"},
+                {"role": "user", "content": "USERSECOND follow-up"},
+                {"role": "assistant", "content": "ASSISTSECOND final answer"},
+            ]
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".jsonl", delete=False, encoding="utf-8"
+        ) as f:
+            f.write(json.dumps(record) + "\n")
+            jsonl_path = f.name
+
+        try:
+            _inputs, labels, meta = pack_sft(jsonl_path, tokenizer, seq_len=512)
+        finally:
+            os.unlink(jsonl_path)
+
+        assert meta["num_records"] == 1
+        row_labels = labels[0]
+        active = [int(t) for t in row_labels[row_labels != -100]]
+        assert len(active) > 0, "Packed multi-turn record has zero valid labels"
+        decoded = tokenizer.decode(active)
+        assert "ASSISTFIRST" in decoded
+        assert "ASSISTSECOND" in decoded
+        assert "USERFIRST" not in decoded
+        assert "USERSECOND" not in decoded
+
+    def test_pack_dataset_writes_eval_bin_and_includes_protocol(self, tmp_path) -> None:
+        """End-to-end: >= 2 pretrain sequences -> pretrain_eval.bin emitted."""
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parent.parent
+        docs = tmp_path / "docs.jsonl"
+        doc_texts = [
+            "# Doc A\n\n" + ("Alpha content for packing test. " * 12) + "\n",
+            "# Doc B\n\n" + ("Beta content for packing test. " * 12) + "\n",
+            "# Doc C\n\n" + ("Gamma content for packing test. " * 12) + "\n",
+            "# Doc D\n\n" + ("Delta content for packing test. " * 12) + "\n",
+        ]
+        docs.write_text(
+            "".join(json.dumps({"content": t}) + "\n" for t in doc_texts),
+            encoding="utf-8",
+        )
+        sft_main = tmp_path / "main.jsonl"
+        sft_main.write_text(
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello!"},
+                    ]
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out_dir = tmp_path / "packed"
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "scripts" / "pack_dataset.py"),
+                "--docs-jsonl",
+                str(docs),
+                "--sft-train-jsonl",
+                str(sft_main),
+                "--out-dir",
+                str(out_dir),
+                "--seq-len",
+                "64",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(repo_root),
+        )
+        assert result.returncode == 0, f"Packing failed: {result.stderr}"
+        assert (out_dir / "pretrain_train.bin").exists()
+        assert (
+            out_dir / "pretrain_eval.bin"
+        ).exists(), "pretrain_eval.bin should be emitted for >= 2 sequences"
+        meta = json.loads((out_dir / "pretrain_meta.json").read_text(encoding="utf-8"))
+        assert meta["eval_sequences"] >= 1
+        assert meta["train_sequences"] >= 1
+        # protocol_sft_qwen.jsonl is auto-included when present on disk
+        assert "Auto-including data/sft/protocol_sft_qwen.jsonl" in result.stdout
+
+
+# ---------------------------------------------------------------------------
 # Re-export load_tokenizer for smoke tests
 # ---------------------------------------------------------------------------
 
