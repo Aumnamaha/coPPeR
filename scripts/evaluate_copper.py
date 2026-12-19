@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from data_schemas import validate_teacher_output
-from model import CopperForCausalLM
+from model import CopperConfig, CopperForCausalLM
 
 
 def load_bin_array(path: Path, dtype=np.uint16) -> np.ndarray:
@@ -324,11 +324,21 @@ def main() -> None:
         print(f"ERROR: Checkpoint directory not found: {args.checkpoint}")
         sys.exit(1)
 
+    # Load the checkpoint's own config (supports both copper-1b and
+    # copper-2b checkpoints; 1B-era config.json falls back to defaults).
+    ckpt_config = CopperConfig.from_checkpoint_dir(args.checkpoint)
+    print(f"Checkpoint arch: {ckpt_config.arch}")
+
     model = CopperForCausalLM.from_pretrained(
         args.checkpoint, device=str(device), dtype=dtype
     )
     params = model.count_parameters()
     print(f"Model parameters: {params:,}")
+    if ckpt_config.use_ngram_table or ckpt_config.mtp_steps > 0:
+        print(
+            "Parameter breakdown: "
+            + ", ".join(f"{k}={v:,}" for k, v in model.parameter_breakdown().items())
+        )
 
     # 1. Perplexity on pretrain eval
     perplexity = compute_perplexity(
@@ -364,8 +374,10 @@ def main() -> None:
     # Save report
     report = {
         "checkpoint": str(args.checkpoint),
+        "arch": ckpt_config.arch,
         "device": str(device),
         "model_parameters": params,
+        "parameter_breakdown": model.parameter_breakdown(),
         "pretrain_eval_perplexity": perplexity,
         "sft_eval_loss": sft_loss,
         "task_probes": probes,

@@ -757,3 +757,94 @@ class TestMTPHead:
             out_b = reloaded(input_ids=ids, return_mtp=True)
         assert torch.allclose(out_a["logits"], out_b["logits"], atol=1e-5)
         assert torch.allclose(out_a["mtp_logits"], out_b["mtp_logits"], atol=1e-5)
+
+
+class TestCopperConfigSerialization:
+    """CopperConfig.to_dict / from_dict / from_checkpoint_dir roundtrips."""
+
+    def test_default_1b_to_dict_from_dict_roundtrip(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        cfg = CopperConfig()
+        restored = CopperConfig.from_dict(cfg.to_dict())
+        assert restored == cfg
+        assert restored.count_parameters() == 992_563_200
+
+    def test_2b_json_roundtrip_preserves_tuple_and_flags(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        cfg = _tiny_2b_config()
+        # Simulate a JSON file roundtrip (lists replace tuples on load).
+        restored = CopperConfig.from_dict(json.loads(json.dumps(cfg.to_dict())))
+        assert restored == cfg
+        assert restored.ngram_orders == (2, 3)
+        assert isinstance(restored.ngram_orders, tuple)
+        assert restored.arch == "copper-2b"
+        assert restored.use_ngram_table is True
+        assert restored.mtp_steps == 1
+        assert restored.mtp_loss_weight == pytest.approx(0.3)
+
+    def test_from_dict_ignores_unknown_keys(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        data = _tiny_2b_config().to_dict()
+        data["totally_unknown_future_field"] = 123
+        restored = CopperConfig.from_dict(data)
+        assert restored == _tiny_2b_config()
+
+    def test_from_checkpoint_dir_2b(self, tmp_path) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig, CopperForCausalLM
+
+        torch.manual_seed(4)
+        model = CopperForCausalLM(_tiny_2b_config())
+        save_dir = tmp_path / "ckpt2b"
+        model.save_pretrained(save_dir)
+
+        cfg = CopperConfig.from_checkpoint_dir(save_dir)
+        assert cfg.arch == "copper-2b"
+        assert cfg.use_ngram_table is True
+        assert cfg.mtp_steps == 1
+        assert cfg.ngram_orders == (2, 3)
+        assert cfg.ngram_num_buckets == 1024
+        assert cfg.ngram_dim == 32
+
+    def test_from_checkpoint_dir_legacy_1b_defaults(self, tmp_path) -> None:
+        """Old 1B config.json without ngram/mtp keys must load with defaults."""
+        _add_src_to_path()
+        from src.model import CopperConfig, CopperForCausalLM
+
+        torch.manual_seed(5)
+        legacy_cfg = CopperConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=32,
+        )
+        model = CopperForCausalLM(legacy_cfg)
+        save_dir = tmp_path / "ckpt1b"
+        model.save_pretrained(save_dir)
+        # Strip any keys a future checkpoint might add; emulate a legacy file.
+        cfg_json = json.loads((save_dir / "config.json").read_text(encoding="utf-8"))
+        for key in ("use_ngram_table", "mtp_steps", "arch", "ngram_orders"):
+            cfg_json.pop(key, None)
+        (save_dir / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+
+        cfg = CopperConfig.from_checkpoint_dir(save_dir)
+        assert cfg.arch == "copper-1b"
+        assert cfg.use_ngram_table is False
+        assert cfg.mtp_steps == 0
+        assert cfg.ngram_orders == (2, 3)
+
+    def test_from_checkpoint_dir_missing_raises(self, tmp_path) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        with pytest.raises(FileNotFoundError):
+            CopperConfig.from_checkpoint_dir(tmp_path)

@@ -658,7 +658,7 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
 
     with open(ckpt / "config.json", encoding="utf-8") as f:
         cfg_dict = json.load(f)
-    config = CopperConfig(**cfg_dict)
+    config = CopperConfig.from_checkpoint_dir(ckpt)
 
     oom_fallback = False
     t0 = time.perf_counter()

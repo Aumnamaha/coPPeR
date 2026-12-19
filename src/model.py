@@ -14,7 +14,7 @@ Llama/Mistral-style architecture with:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +179,42 @@ class CopperConfig:
             "gpu_active_params": gpu_active,
             "total_params": total,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict of all config fields.
+
+        ``ngram_orders`` is emitted as a list (JSON-safe); ``from_dict``
+        converts it back to a tuple on the round-trip.
+        """
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CopperConfig:
+        """Reconstruct a CopperConfig from a dict, ignoring unknown keys.
+
+        Backward-compatible with 1B-era config.json files that lack the
+        ngram/mtp keys (dataclass defaults apply).  Converts
+        ``ngram_orders`` back to a tuple when it arrives as a list from JSON.
+        """
+        field_names = {f.name for f in fields(cls)}
+        kwargs = {k: v for k, v in data.items() if k in field_names}
+        if isinstance(kwargs.get("ngram_orders"), (list, tuple)):
+            kwargs["ngram_orders"] = tuple(int(o) for o in kwargs["ngram_orders"])
+        return cls(**kwargs)
+
+    @classmethod
+    def from_checkpoint_dir(cls, ckpt_dir: str | Path) -> CopperConfig:
+        """Load the CopperConfig saved alongside a checkpoint (config.json).
+
+        Supports both copper-1b and copper-2b checkpoints: 1B-era config.json
+        files without ngram/mtp keys cleanly fall back to the defaults.
+        """
+        ckpt_dir = Path(ckpt_dir)
+        cfg_path = ckpt_dir / "config.json"
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"No config.json in {ckpt_dir}")
+        with open(str(cfg_path), encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))
 
 
 # ---------------------------------------------------------------------------
@@ -953,7 +989,7 @@ class CopperForCausalLM(nn.Module):
         load_dir = Path(load_dir)
         with open(load_dir / "config.json", encoding="utf-8") as f:
             cfg_dict = json.load(f)
-        config = CopperConfig(**cfg_dict)
+        config = CopperConfig.from_dict(cfg_dict)
         model = cls(config).to(dtype).to(device)
 
         from safetensors.torch import load_file

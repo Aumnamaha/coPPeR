@@ -374,14 +374,9 @@ def export_gguf(
     Returns a dict with hf_dir, gguf_binary, quantization, tensor_count,
     file_size_bytes, parameter_count and rope_permuted.
     """
-    # Load config
-    config_path = checkpoint_dir / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"No config.json in {checkpoint_dir}")
-
-    with open(str(config_path), "r", encoding="utf-8") as f:
-        cfg_dict = json.load(f)
-    config = CopperConfig(**cfg_dict)
+    # Load config (supports both copper-1b and copper-2b checkpoints; 1B-era
+    # config.json files without ngram/mtp keys cleanly fall back to defaults)
+    config = CopperConfig.from_checkpoint_dir(checkpoint_dir)
 
     # Load model weights from safetensors (CPU only — never touch GPU VRAM)
     st_path = checkpoint_dir / "model.safetensors"
@@ -460,6 +455,20 @@ def export_gguf(
                 )
                 t = _rope_interleaved_to_split(t, num_heads)
             tensor_specs.append((name, t, _ggml_type_for(name, quantize)))
+
+    # coPPeR-2B sidecar tensors (RAM n-gram table + MTP head) are NOT part of
+    # the GGUF v3 "llama" architecture: skip them so the binary stays 100%
+    # spec-compliant for llama.cpp / LM Studio (0 INCOMPAT). They remain
+    # available in the HF safetensors export and the PyTorch checkpoint.
+    _sidecar_prefixes = ("ngram_table.", "mtp_head.")
+    sidecar_keys = sorted(k for k in state_dict if k.startswith(_sidecar_prefixes))
+    if sidecar_keys:
+        print(
+            f"INFO: coPPeR-2B checkpoint detected — {len(sidecar_keys)} sidecar "
+            f"tensor(s) (ngram_table.*, mtp_head.*) excluded from GGUF v3 "
+            "(llama architecture supports backbone tensors only); they remain "
+            "in the HF export and PyTorch checkpoint."
+        )
 
     total_tensors = len(tensor_specs)
     parameter_count = sum(int(t.numel()) for _, t, _ in tensor_specs)
@@ -609,6 +618,11 @@ def export_gguf(
         "vocab_size": config.vocab_size,
     }
 
+    # Merge the FULL CopperConfig (arch, use_ngram_table, ngram_*, mtp_* ...) so
+    # HF consumers can reconstruct coPPeR-2B checkpoints; HF-specific keys
+    # (_name_or_path, architectures, model_type, torch_dtype, ...) are kept.
+    hf_config.update(config.to_dict())
+
     with open(str(hf_dir / "config.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(hf_config, f, indent=2)
 
@@ -621,7 +635,13 @@ def export_gguf(
 
     hf_tensors: dict[str, torch.Tensor] = {}
     for key, value in state_dict.items():
-        new_key = key if key == "lm_head.weight" else f"model.{key}"
+        # Backbone keys get the HF "model." prefix; lm_head.weight stays
+        # unprefixed (untied head) and coPPeR-2B sidecar tensors
+        # (ngram_table.*, mtp_head.*) are saved verbatim under their own names.
+        if key == "lm_head.weight" or key.startswith(_sidecar_prefixes):
+            new_key = key
+        else:
+            new_key = f"model.{key}"
         hf_tensors[new_key] = value.to(torch.bfloat16)
     save_safetensors(hf_tensors, str(hf_dir / "model.safetensors"))
     print(f"HF-compatible directory: {hf_dir} (model.safetensors written)")

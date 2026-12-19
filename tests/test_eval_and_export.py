@@ -787,3 +787,143 @@ class TestEvaluatePerplexitySingleShift:
         ppl = compute_perplexity(NextTokenOracle(), p, seq_len=5)
         assert ppl is not None
         assert ppl < 1.02, f"Expected perplexity ~1.0 for perfect predictor, got {ppl}"
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 37: coPPeR-2B checkpoint config awareness (eval + GGUF/HF export)
+# ---------------------------------------------------------------------------
+
+
+def _tiny_2b_eval_config():
+    """Tiny copper-2b config for fast CPU eval/export tests."""
+    from src.model import CopperConfig
+
+    return CopperConfig(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=64,
+        arch="copper-2b",
+        use_ngram_table=True,
+        ngram_num_buckets=1024,
+        ngram_dim=32,
+        ngram_orders=(2, 3),
+        ngram_offload_cpu=True,
+        mtp_steps=1,
+        mtp_loss_weight=0.3,
+    )
+
+
+class TestCopper2BEvalAndExport:
+    """evaluate_copper.py / export_gguf.py must load 2B checkpoint configs."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path):
+        self.tmp_dir = tmp_path
+        from src.model import CopperForCausalLM
+
+        model = CopperForCausalLM(_tiny_2b_eval_config())
+        ckpt_dir = tmp_path / "tiny_2b_ckpt"
+        model.save_pretrained(ckpt_dir)
+        self.ckpt_path = str(ckpt_dir)
+
+        # Minimal valid tokenizer.json (vocab mismatch is warning-only).
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+        tok = Tokenizer(models.BPE(unk_token="<|unk|>"))
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        for i in range(64):
+            tok.add_tokens([f"<|tok_{i}|>"])
+        tok_path = tmp_path / "tokenizer.json"
+        tok.save(str(tok_path))
+        self.tokenizer_path = str(tok_path)
+
+    def test_evaluate_copper_2b_report(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(
+                    Path(__file__).resolve().parent.parent
+                    / "scripts"
+                    / "evaluate_copper.py"
+                ),
+                "--checkpoint",
+                self.ckpt_path,
+                "--out-report",
+                str(self.tmp_dir / "eval_report_2b.json"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        assert result.returncode == 0, f"2B evaluation failed: {result.stderr}"
+        report_path = self.tmp_dir / "eval_report_2b.json"
+        with open(str(report_path)) as f:
+            report = json.load(f)
+        assert report["arch"] == "copper-2b"
+        bd = report["parameter_breakdown"]
+        assert bd["ngram_table_params"] > 0
+        assert bd["mtp_params"] > 0
+        assert bd["gpu_active_params"] < bd["total_params"]
+        assert bd["total_params"] == (
+            bd["backbone_params"]
+            + bd["ngram_table_params"]
+            + bd["ngram_projection_params"]
+            + bd["mtp_params"]
+        )
+
+    def test_export_gguf_2b_filters_sidecars_and_hf_keeps_them(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(
+                    Path(__file__).resolve().parent.parent
+                    / "scripts"
+                    / "export_gguf.py"
+                ),
+                "--checkpoint",
+                self.ckpt_path,
+                "--tokenizer",
+                self.tokenizer_path,
+                "--out-dir",
+                str(self.tmp_dir),
+                "--quant",
+                "q8_0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        assert result.returncode == 0, f"2B GGUF export failed: {result.stderr}"
+
+        # GGUF v3 header: magic(4) + version u32 + tensor_count u64 + meta u64
+        gguf_path = self.tmp_dir / "copper-1b-q8_0.gguf"
+        with open(str(gguf_path), "rb") as f:
+            head = f.read(16)
+        assert head[:4] == b"GGUF", f"Bad GGUF magic: {head[:4]!r}"
+        assert int.from_bytes(head[4:8], "little") == 3, "Expected GGUF v3"
+        tensor_count = int.from_bytes(head[8:16], "little")
+        # Backbone only: 3 shared tensors + 9 per layer * 2 layers = 21.
+        assert tensor_count == 21, f"Expected 21 backbone tensors, got {tensor_count}"
+
+        # HF export must keep ALL sidecar tensors + full config.
+        hf_dir = self.tmp_dir / "copper-1b-hf"
+        hf_cfg = json.loads((hf_dir / "config.json").read_text())
+        assert hf_cfg["arch"] == "copper-2b"
+        assert hf_cfg["use_ngram_table"] is True
+        assert hf_cfg["mtp_steps"] == 1
+
+        from safetensors import safe_open
+
+        with safe_open(str(hf_dir / "model.safetensors"), framework="pt") as f:
+            keys = list(f.keys())
+        assert any(k.startswith("ngram_table.") for k in keys)
+        assert any(k.startswith("mtp_head.") for k in keys)
+        # Backbone tensors keep the HF `model.` prefix.
+        assert any(k.startswith("model.") for k in keys)

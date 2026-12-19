@@ -112,7 +112,6 @@ def _load_pytorch_model(checkpoint_dir: str) -> None:
         import torch
 
         model_path = Path(checkpoint_dir) / "model.safetensors"
-        config_path = Path(checkpoint_dir) / "config.json"
 
         if not model_path.exists():
             raise FileNotFoundError(
@@ -128,10 +127,7 @@ def _load_pytorch_model(checkpoint_dir: str) -> None:
             sys.path.insert(0, _sys_model)
         from model import CopperConfig, CopperForCausalLM
 
-        cfg_data = json.loads(config_path.read_text())
-        config = CopperConfig(
-            **{k: v for k, v in cfg_data.items() if hasattr(CopperConfig(), k)}
-        )
+        config = CopperConfig.from_checkpoint_dir(checkpoint_dir)
         state_dict = safe_load(str(model_path))
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -214,8 +210,13 @@ def _run_pytorch_inference(messages: list[dict], max_new_tokens: int = 128) -> s
 
     # Resolve and ban the <|unk|> token ID during decoding
     unk_id = tokenizer.token_to_id("<|unk|>")
+    # coPPeR-2B checkpoints with an MTP head use self-speculative greedy decoding
+    # (verified token-for-token identical to standard greedy generate()).
+    generate_fn = _model.generate
+    if getattr(_model.config, "mtp_steps", 0) > 0:
+        generate_fn = _model.generate_with_mtp
     with torch.no_grad():
-        outputs = _model.generate(
+        outputs = generate_fn(
             input_tensor,
             max_new_tokens=max_new_tokens,
             temperature=0.0,  # greedy for deterministic editing
