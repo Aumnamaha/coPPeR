@@ -848,3 +848,87 @@ class TestCopperConfigSerialization:
 
         with pytest.raises(FileNotFoundError):
             CopperConfig.from_checkpoint_dir(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 39: Gradient checkpointing API & numerical equivalence
+# ---------------------------------------------------------------------------
+
+
+class TestGradientCheckpointingAPI:
+    """Gradient checkpointing enable/disable + numerical equivalence.
+
+    Uses fresh models (never the shared module-scoped ``tiny_model`` fixture,
+    whose legacy test leaves checkpointing enabled and never disables it).
+    """
+
+    @staticmethod
+    def _fresh_tiny_model(device):
+        _add_src_to_path()
+        from src.model import CopperConfig, CopperForCausalLM
+
+        torch.manual_seed(1234)
+        cfg = CopperConfig(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        model = CopperForCausalLM(cfg).to(device).to(torch.float32)
+        model.train()
+        return model
+
+    def test_default_flag_disabled(self, device) -> None:
+        """A fresh model must start with gradient checkpointing disabled."""
+        model = self._fresh_tiny_model(device)
+        assert model.gradient_checkpointing is False
+        assert model.use_gradient_checkpointing is False
+
+    def test_enable_disable_and_legacy_aliases(self, device) -> None:
+        """HF-style methods and pre-SP39 aliases toggle the same flag."""
+        model = self._fresh_tiny_model(device)
+        model.gradient_checkpointing_enable()
+        assert model.gradient_checkpointing is True
+        assert model.use_gradient_checkpointing is True
+        model.gradient_checkpointing_disable()
+        assert model.gradient_checkpointing is False
+        model.enable_gradient_checkpointing()
+        assert model.gradient_checkpointing is True
+        model.disable_gradient_checkpointing()
+        assert model.gradient_checkpointing is False
+
+    def test_checkpointed_forward_matches_standard(self, device) -> None:
+        """Checkpointed training must match standard forward/backward."""
+        ref_model = self._fresh_tiny_model(device)
+        ckpt_model = self._fresh_tiny_model(device)
+        ckpt_model.gradient_checkpointing_enable()
+
+        torch.manual_seed(99)
+        input_ids = torch.randint(0, 256, (2, 16), device=device)
+        labels = input_ids.clone()
+
+        out_ref = ref_model(input_ids, labels=labels)
+        out_ref["loss"].backward()
+        out_ckpt = ckpt_model(input_ids, labels=labels)
+        out_ckpt["loss"].backward()
+
+        assert torch.allclose(out_ref["logits"], out_ckpt["logits"], atol=1e-5)
+        assert abs(out_ref["loss"].item() - out_ckpt["loss"].item()) < 1e-5
+
+        ref_grads = {
+            name: p.grad
+            for name, p in ref_model.named_parameters()
+            if p.grad is not None
+        }
+        ckpt_grads = {
+            name: p.grad
+            for name, p in ckpt_model.named_parameters()
+            if p.grad is not None
+        }
+        assert set(ref_grads) == set(ckpt_grads)
+        for name in sorted(ref_grads):
+            assert torch.allclose(
+                ref_grads[name], ckpt_grads[name], atol=1e-5
+            ), f"gradient mismatch for {name}"

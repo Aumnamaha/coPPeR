@@ -855,3 +855,156 @@ class TestSmokeTrainingCopper2B:
         assert match is not None, f"No end_loss in summary: {result.stdout}"
         end_loss = float(match.group(1))
         assert end_loss > 0.0 and math.isfinite(end_loss)
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 39: Low-VRAM optimizer selection & memory footprint estimation
+# ---------------------------------------------------------------------------
+
+
+def _tiny_2b_cfg():
+    """Tiny copper-2b-style config (offloaded n-gram table + MTP) for SP39."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+    from model import CopperConfig
+
+    return CopperConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=32,
+        use_ngram_table=True,
+        ngram_num_buckets=64,
+        ngram_dim=16,
+        ngram_offload_cpu=True,
+        mtp_steps=1,
+        mtp_loss_weight=0.3,
+    )
+
+
+class TestBuildOptimizerLowVRAM:
+    """build_optimizer steps cleanly across auto/adamw/adafactor."""
+
+    @pytest.mark.parametrize("optimizer_name", ["auto", "adamw", "adafactor"])
+    def test_build_optimizer_steps_cleanly(self, optimizer_name):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import build_optimizer
+
+        from model import CopperForCausalLM
+
+        torch.manual_seed(7)
+        model = CopperForCausalLM(_tiny_2b_cfg())
+        model.train()
+        device = next(model.parameters()).device
+        optimizer = build_optimizer(
+            model, 1e-3, optimizer_name=optimizer_name, device=device
+        )
+
+        # Every trainable parameter is covered exactly once.
+        total = sum(len(group["params"]) for group in optimizer.param_groups)
+        assert total == len(list(model.parameters()))
+
+        # The cpu_offload group appears only when the backbone is on CUDA.
+        group_names = {group.get("group") for group in optimizer.param_groups}
+        if device.type == "cuda":
+            assert "cpu_offload" in group_names
+        else:
+            assert "cpu_offload" not in group_names
+
+        # Forward + backward + optimizer step must run and move weights.
+        input_ids = torch.randint(0, 64, (1, 8))
+        labels = input_ids.clone()
+        out = model(input_ids, labels=labels)
+        out["loss"].backward()
+        before = model.embed_tokens.weight.detach().clone()
+        optimizer.step()
+        assert not torch.equal(before, model.embed_tokens.weight.detach())
+
+        # The CPU-offloaded n-gram table still receives gradients.
+        assert model.ngram_table.table.weight.grad is not None
+
+
+class TestSplitParamGroups:
+    """CPU-offload param-group split logic (fake-param unit test)."""
+
+    def test_cuda_backbone_splits_offloaded_table(self):
+        import torch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import _split_param_groups
+
+        class FakeParam:
+            def __init__(self, dev: str):
+                self.device = torch.device(dev)
+                self.requires_grad = True
+
+        class FakeModel:
+            def __init__(self):
+                self._params = [FakeParam("cuda"), FakeParam("cpu"), FakeParam("cpu")]
+
+            def parameters(self):
+                return iter(self._params)
+
+        main, cpu = _split_param_groups(FakeModel(), torch.device("cuda"))
+        assert len(main) == 1
+        assert len(cpu) == 2
+
+        # CPU backbone keeps everything in the main group (no offload split).
+        main, cpu = _split_param_groups(FakeModel(), torch.device("cpu"))
+        assert len(main) == 3
+        assert len(cpu) == 0
+
+
+class TestEstimateMemoryFootprint:
+    """coPPeR-2B estimated footprint must fit the 12 GB RTX 5070 Ti."""
+
+    @staticmethod
+    def _copper_2b_cfg():
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+        from model import CopperConfig
+
+        return CopperConfig.copper_2b()
+
+    def test_auto_and_adafactor_fit_12gb_with_checkpointing(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import estimate_memory_footprint
+
+        cfg = self._copper_2b_cfg()
+        for opt in ("auto", "adafactor"):
+            fp = estimate_memory_footprint(
+                cfg,
+                optimizer_name=opt,
+                batch_size=1,
+                seq_len=2048,
+                gradient_checkpointing=True,
+            )
+            assert fp["gpu_gb"] < 8.5, (
+                f"optimizer={opt}: estimated {fp['gpu_gb']:.2f} GiB GPU "
+                "exceeds the 8.5 GiB low-VRAM budget"
+            )
+            assert fp["ram_gb"] < 20.0, (
+                f"optimizer={opt}: estimated {fp['ram_gb']:.2f} GiB RAM "
+                "exceeds the 20 GiB budget (32 GB machine)"
+            )
+
+    def test_standard_adamw_batch4_no_ckpt_exceeds_12gb(self):
+        """Documents the OOM the low-VRAM path exists to avoid."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from train_copper import estimate_memory_footprint
+
+        cfg = self._copper_2b_cfg()
+        fp = estimate_memory_footprint(
+            cfg,
+            optimizer_name="adamw",
+            batch_size=4,
+            seq_len=2048,
+            gradient_checkpointing=False,
+        )
+        assert fp["gpu_gb"] > 12.0, (
+            "expected fp32 AdamW @ batch 4 without checkpointing to exceed "
+            f"12 GiB, got {fp['gpu_gb']:.2f} GiB"
+        )

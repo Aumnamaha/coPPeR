@@ -257,6 +257,224 @@ def _build_optimizer(model, lr: float) -> torch.optim.Optimizer:
     return torch.optim.AdamW(params, lr=lr, fused=use_fused)
 
 
+# ---------------------------------------------------------------------------
+# Low-VRAM optimizer selection & memory footprint estimation (Sub-Prompt 39)
+# ---------------------------------------------------------------------------
+
+
+def _bitsandbytes_available() -> bool:
+    """True when bitsandbytes exposes a usable AdamW8bit optimizer."""
+    try:
+        from bitsandbytes.optim import AdamW8bit  # noqa: F401
+    except Exception:  # noqa: BLE001 - optional dep may fail any import way
+        return False
+    return True
+
+
+def _transformers_adafactor_available() -> bool:
+    """True when transformers.Adafactor is importable."""
+    try:
+        from transformers import Adafactor  # noqa: F401
+    except Exception:  # noqa: BLE001 - optional dep may fail any import way
+        return False
+    return True
+
+
+def _resolve_optimizer_name(optimizer_name: str) -> str:
+    """Resolve the ``--optimizer`` choice to a concrete optimizer name.
+
+    "auto" policy (12 GB RTX 5070 Ti target):
+      1. bitsandbytes AdamW8bit on CUDA when importable and functional;
+      2. otherwise transformers Adafactor when total GPU VRAM <= 13 GiB
+         (keeps the static GPU footprint < 7 GiB instead of ~11.5 GiB for
+         fp32 AdamW states);
+      3. otherwise torch.optim.AdamW(foreach=False) when >= 11.5 GiB free;
+      4. last resort Adafactor (memory-lean) when neither condition holds;
+      5. CPU-only devices use plain torch.optim.AdamW.
+    """
+    if optimizer_name != "auto":
+        return optimizer_name
+    if not torch.cuda.is_available():
+        return "adamw"
+    if _bitsandbytes_available():
+        return "adamw_8bit"
+    try:
+        total_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
+    except Exception:  # noqa: BLE001 - defensive CUDA capability probe
+        total_gib = float("inf")
+    if total_gib <= 13.0:
+        return "adafactor" if _transformers_adafactor_available() else "adamw"
+    try:
+        free_bytes, _total = torch.cuda.mem_get_info(0)
+    except Exception:  # noqa: BLE001 - defensive CUDA capability probe
+        free_bytes = 0
+    if free_bytes / 2**30 >= 11.5:
+        return "adamw"
+    return "adafactor" if _transformers_adafactor_available() else "adamw"
+
+
+def _split_param_groups(model, backbone_device: torch.device):
+    """Split trainable params into (main, cpu_offload) lists.
+
+    The coPPeR-2B n-gram embedding table can live in system RAM
+    (``ngram_offload_cpu=True``). When the backbone is on CUDA, every
+    CPU-resident trainable parameter forms its own ``cpu_offload`` group
+    that the GPU optimizer never touches; on CPU-only runs everything
+    stays in the single main group.
+    """
+    main_params: list = []
+    cpu_params: list = []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if backbone_device.type == "cuda" and p.device.type == "cpu":
+            cpu_params.append(p)
+        else:
+            main_params.append(p)
+    return main_params, cpu_params
+
+
+def build_optimizer(
+    model,
+    lr: float,
+    weight_decay: float = 0.01,
+    optimizer_name: str = "auto",
+    device: torch.device | None = None,
+) -> torch.optim.Optimizer:
+    """Build a memory-efficient training optimizer (Sub-Prompt 39).
+
+    - A separate ``cpu_offload`` param group keeps the offloaded n-gram
+      table (and its optimizer state) in system RAM.
+    - ``auto`` picks bitsandbytes AdamW8bit on CUDA when available, else
+      transformers Adafactor on <= 13 GiB GPUs, else AdamW (see
+      :func:`_resolve_optimizer_name`).
+    - Explicit ``adamw_8bit`` without bitsandbytes raises RuntimeError.
+    """
+    if device is None:
+        device = next(model.parameters()).device
+    if optimizer_name == "adamw_8bit" and not _bitsandbytes_available():
+        raise RuntimeError(
+            "--optimizer adamw_8bit requested but bitsandbytes is not "
+            "installed in this environment; use --optimizer auto instead."
+        )
+    resolved = _resolve_optimizer_name(optimizer_name)
+    main_params, cpu_params = _split_param_groups(model, device)
+
+    groups: list[dict] = []
+    if main_params:
+        groups.append({"params": main_params, "group": "main"})
+    if cpu_params:
+        groups.append({"params": cpu_params, "group": "cpu_offload"})
+
+    if resolved == "adamw_8bit":
+        from bitsandbytes.optim import AdamW8bit
+
+        optimizer = AdamW8bit(groups, lr=lr, weight_decay=weight_decay)
+    elif resolved == "adafactor":
+        from transformers import Adafactor
+
+        optimizer = Adafactor(
+            groups,
+            lr=lr,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+            weight_decay=weight_decay,
+        )
+    else:
+        all_cuda = bool(groups) and all(p.is_cuda for g in groups for p in g["params"])
+        optimizer = torch.optim.AdamW(
+            groups, lr=lr, weight_decay=weight_decay, fused=all_cuda
+        )
+    return optimizer
+
+
+def estimate_memory_footprint(
+    model,
+    optimizer_name: str = "auto",
+    batch_size: int = 1,
+    seq_len: int = 2048,
+    gradient_checkpointing: bool = True,
+) -> dict:
+    """Estimate the GPU (VRAM) and system RAM footprint of one training run.
+
+    Accepts a :class:`CopperForCausalLM` instance or a bare
+    :class:`CopperConfig` (for pre-flight estimates without materialising
+    the ~2.15 GiB n-gram table). Returns a dict with ``gpu_gb``, ``ram_gb``
+    and the resolved ``optimizer`` name plus a ``details`` breakdown.
+
+    Estimation model (documented constants):
+      * GPU weights + gradients: gpu_active_params x 2 bytes (BF16).
+      * Optimizer state: adamw 8 B/param, adamw_8bit 2 B/param,
+        adafactor ~0 B/param (factorised second moments).
+      * Activations: checkpointed training keeps each layer input only
+        (1 x hidden per token per layer) plus one layer's internals during
+        backward recomputation; non-checkpointed keeps ~10 x hidden per
+        token per layer (q/k/v/o, SwiGLU gate/up/down, norms, residuals).
+      * Logits: batch x seq x vocab x 2 bytes (BF16).
+      * CUDA context + cuBLAS/cuDNN workspaces: 0.6 GiB.
+      * RAM: the CPU-offloaded n-gram table stays FP32 (the ``_apply``
+        offload guard skips device AND dtype conversion), plus fp32
+        gradients and fp32 AdamW-style state when applicable.
+    """
+    cfg = model.config if hasattr(model, "config") else model
+    breakdown = cfg.parameter_breakdown()
+    gpu_params = breakdown["gpu_active_params"]
+    table_params = breakdown["ngram_table_params"]
+    d = cfg.hidden_size
+    n_layers = cfg.num_hidden_layers
+    vocab = cfg.vocab_size
+    intermediate = cfg.intermediate_size
+
+    resolved = _resolve_optimizer_name(optimizer_name)
+    opt_bytes_per_param = {"adamw": 8, "adamw_8bit": 2, "adafactor": 0}[resolved]
+
+    GiB = 1024**3
+    weight_gb = gpu_params * 2 / GiB
+    grad_gb = gpu_params * 2 / GiB
+    opt_gb = gpu_params * opt_bytes_per_param / GiB
+
+    act_units = 1 if gradient_checkpointing else 10
+    act_gb = batch_size * seq_len * d * 2 * n_layers * act_units / GiB
+    if gradient_checkpointing:
+        # One layer is materialised during backward recomputation.
+        act_gb += batch_size * seq_len * (2 * d + 2 * intermediate) * 2 / GiB
+    logits_gb = batch_size * seq_len * vocab * 2 / GiB
+    cuda_context_gb = 0.6
+
+    gpu_gb = weight_gb + grad_gb + opt_gb + act_gb + logits_gb + cuda_context_gb
+
+    table_weight_gb = table_params * 4 / GiB
+    table_grad_gb = table_params * 4 / GiB if table_params else 0.0
+    if resolved == "adamw":
+        table_opt_gb = table_params * 8 / GiB
+    elif resolved == "adamw_8bit":
+        table_opt_gb = table_params * 2 / GiB
+    else:
+        table_opt_gb = 0.0
+    ram_gb = table_weight_gb + table_grad_gb + table_opt_gb
+
+    return {
+        "gpu_gb": gpu_gb,
+        "ram_gb": ram_gb,
+        "optimizer": resolved,
+        "details": {
+            "gpu_weight_gb": weight_gb,
+            "gpu_grad_gb": grad_gb,
+            "gpu_optimizer_gb": opt_gb,
+            "activation_gb": act_gb,
+            "logits_gb": logits_gb,
+            "cuda_context_gb": cuda_context_gb,
+            "ngram_table_weight_gb": table_weight_gb,
+            "ngram_table_grad_gb": table_grad_gb,
+            "ngram_table_optimizer_gb": table_opt_gb,
+            "gradient_checkpointing": bool(gradient_checkpointing),
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+        },
+    }
+
+
 def _model_has_mtp(model) -> bool:
     """True when the model exposes an MTP head (copper-2b with mtp_steps > 0).
 
@@ -357,6 +575,7 @@ def run_stage_pretrain(
     lr: float,
     seq_len: int = 2048,
     resume_from: str | None = None,
+    optimizer_name: str = "auto",
 ) -> dict:
     """Run Stage 1 causal LM pretraining.
 
@@ -370,6 +589,20 @@ def run_stage_pretrain(
     print("STAGE 1: Causal LM Pretraining")
     print(f"{'='*60}")
 
+    footprint = estimate_memory_footprint(
+        model,
+        optimizer_name=optimizer_name,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        gradient_checkpointing=bool(getattr(model, "gradient_checkpointing", False)),
+    )
+    print(
+        f"Estimated footprint: GPU ~{footprint['gpu_gb']:.2f} GiB, "
+        f"RAM ~{footprint['ram_gb']:.2f} GiB "
+        f"(optimizer={footprint['optimizer']}, batch_size={batch_size}, "
+        f"seq_len={seq_len}, grad_ckpt={footprint['details']['gradient_checkpointing']})"
+    )
+
     data_path = packed_dir / "pretrain_train.bin"
     if not data_path.exists():
         raise FileNotFoundError(f"Packed pretrain data not found: {data_path}")
@@ -379,7 +612,7 @@ def run_stage_pretrain(
         dataset, batch_size=batch_size, shuffle=True, num_workers=0
     )
 
-    optimizer = _build_optimizer(model, lr)
+    optimizer = build_optimizer(model, lr, optimizer_name=optimizer_name, device=device)
     total_steps = steps
     warmup_steps = max(10, int(steps * 0.05))
     scheduler = CosineWarmupScheduler(optimizer, total_steps, warmup_steps)
@@ -499,6 +732,7 @@ def run_stage_sft(
     grad_accum: int,
     lr: float,
     resume_from: str | None = None,
+    optimizer_name: str = "auto",
 ) -> dict:
     """Run Stage 2 SFT distillation.
 
@@ -510,6 +744,20 @@ def run_stage_sft(
     print("STAGE 2: Supervised Fine-Tuning (Teacher Distillation)")
     print(f"{'='*60}")
 
+    footprint = estimate_memory_footprint(
+        model,
+        optimizer_name=optimizer_name,
+        batch_size=batch_size,
+        seq_len=2048,  # SFTDataset packs records at the fixed 2048 seq len
+        gradient_checkpointing=bool(getattr(model, "gradient_checkpointing", False)),
+    )
+    print(
+        f"Estimated footprint: GPU ~{footprint['gpu_gb']:.2f} GiB, "
+        f"RAM ~{footprint['ram_gb']:.2f} GiB "
+        f"(optimizer={footprint['optimizer']}, batch_size={batch_size}, "
+        f"seq_len=2048, grad_ckpt={footprint['details']['gradient_checkpointing']})"
+    )
+
     inputs_path = packed_dir / "sft_train_inputs.bin"
     labels_path = packed_dir / "sft_train_labels.bin"
     if not inputs_path.exists():
@@ -520,7 +768,7 @@ def run_stage_sft(
         dataset, batch_size=batch_size, shuffle=True, num_workers=0
     )
 
-    optimizer = _build_optimizer(model, lr)
+    optimizer = build_optimizer(model, lr, optimizer_name=optimizer_name, device=device)
     total_steps = steps
     warmup_steps = max(10, int(steps * 0.05))
     scheduler = CosineWarmupScheduler(optimizer, total_steps, warmup_steps)
@@ -681,6 +929,21 @@ def main() -> None:
         help="Model architecture variant: copper-1b (default) or copper-2b "
         "(RAM-offloaded n-gram table + MTP head).",
     )
+    parser.add_argument(
+        "--optimizer",
+        choices=["auto", "adamw", "adamw_8bit", "adafactor"],
+        default="auto",
+        help="Optimizer: 'auto' picks bitsandbytes AdamW8bit on CUDA when "
+        "available, else transformers Adafactor on <=13 GiB GPUs, else "
+        "AdamW; CPU-only runs use AdamW.",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable gradient checkpointing (default: auto — "
+        "enabled for copper-2b, disabled for copper-1b).",
+    )
 
     args = parser.parse_args()
 
@@ -744,7 +1007,19 @@ def main() -> None:
     # Create model
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     model = CopperForCausalLM(cfg).to(device).to(dtype)
-    model.enable_gradient_checkpointing()
+
+    # Gradient checkpointing: auto-enabled for copper-2b (low-VRAM path),
+    # disabled for copper-1b unless explicitly requested.
+    if args.gradient_checkpointing is None:
+        use_grad_ckpt = args.arch == "copper-2b"
+    else:
+        use_grad_ckpt = bool(args.gradient_checkpointing)
+    if use_grad_ckpt:
+        model.gradient_checkpointing_enable()
+    else:
+        model.gradient_checkpointing_disable()
+    print(f"Gradient checkpointing: {'enabled' if use_grad_ckpt else 'disabled'}")
+
     params = model.count_parameters()
     print(f"Model: {params:,} parameters, dtype={dtype}")
     if cfg.use_ngram_table or cfg.mtp_steps > 0:
@@ -758,6 +1033,20 @@ def main() -> None:
                 f"n-gram table device: {model.ngram_table.table.weight.device} "
                 f"(backbone device: {device})"
             )
+
+    footprint = estimate_memory_footprint(
+        model,
+        optimizer_name=args.optimizer,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        gradient_checkpointing=use_grad_ckpt,
+    )
+    print(
+        f"Estimated memory footprint: GPU ~{footprint['gpu_gb']:.2f} GiB, "
+        f"RAM ~{footprint['ram_gb']:.2f} GiB "
+        f"(optimizer={footprint['optimizer']}, batch_size={args.batch_size}, "
+        f"seq_len={args.seq_len}, grad_ckpt={use_grad_ckpt})"
+    )
 
     # Ensure checkpoint dir exists
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -779,6 +1068,7 @@ def main() -> None:
             lr=args.lr_pretrain,
             seq_len=args.seq_len,
             resume_from=resume_path,
+            optimizer_name=args.optimizer,
         )
 
     # Stage 2: SFT
@@ -799,6 +1089,7 @@ def main() -> None:
             grad_accum=args.grad_accum,
             lr=args.lr_sft,
             resume_from=resume_path,
+            optimizer_name=args.optimizer,
         )
 
     # Save final checkpoint

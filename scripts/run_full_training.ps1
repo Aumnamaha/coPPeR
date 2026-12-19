@@ -23,13 +23,15 @@
 .PARAMETER SftSteps
     Stage 2 SFT optimizer steps (default 600).
 .PARAMETER BatchSize
-    Stage 1 per-device batch size (default 4).
+    Stage 1 per-device batch size (default 1; low-VRAM default for the
+    12 GB RTX 5070 Ti with gradient checkpointing + Adafactor).
 .PARAMETER GradAccum
-    Stage 1 gradient accumulation micro-steps (default 2).
+    Stage 1 gradient accumulation micro-steps (default 8; keeps the
+    effective batch size at 8 sequences = 16,384 tokens/step).
 .PARAMETER SftBatchSize
-    Stage 2 per-device batch size (default 4).
+    Stage 2 per-device batch size (default 1; low-VRAM default).
 .PARAMETER SftGradAccum
-    Stage 2 gradient accumulation micro-steps (default 2).
+    Stage 2 gradient accumulation micro-steps (default 8).
 .PARAMETER SkipVramCheck
     Bypass the free-VRAM safety gate (NOT recommended).
 .PARAMETER Arch
@@ -46,10 +48,10 @@
 param(
     [int]$PretrainSteps = 1000,
     [int]$SftSteps = 600,
-    [int]$BatchSize = 4,
-    [int]$GradAccum = 2,
-    [int]$SftBatchSize = 4,
-    [int]$SftGradAccum = 2,
+    [int]$BatchSize = 1,
+    [int]$GradAccum = 8,
+    [int]$SftBatchSize = 1,
+    [int]$SftGradAccum = 8,
     [switch]$SkipVramCheck,
     [ValidateSet("copper-1b", "copper-2b")]
     [string]$Arch = "copper-2b"
@@ -143,7 +145,9 @@ Invoke-Step "STEP 2/6: Stage 1 pretrain ($PretrainSteps steps, arch=$Arch)" $Pyt
     "--arch", "$Arch",
     "--pretrain-steps", "$PretrainSteps",
     "--batch-size", "$BatchSize",
-    "--grad-accum", "$GradAccum"
+    "--grad-accum", "$GradAccum",
+    "--optimizer", "auto",
+    "--gradient-checkpointing"
 )
 
 # ---- STEP 3/6: Stage 2 SFT (warm-start from stage-1 weights) ----------------
@@ -154,6 +158,8 @@ Invoke-Step "STEP 3/6: Stage 2 SFT ($SftSteps steps, arch=$Arch)" $Python @(
     "--sft-steps", "$SftSteps",
     "--batch-size", "$SftBatchSize",
     "--grad-accum", "$SftGradAccum",
+    "--optimizer", "auto",
+    "--gradient-checkpointing",
     "--resume-from", "checkpoints/copper_1b_final"
 )
 

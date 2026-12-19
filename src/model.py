@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F
 
@@ -705,19 +706,33 @@ class CopperForCausalLM(nn.Module):
         if cfg.mtp_steps > 0:
             self.mtp_head = MTPHead(cfg)
 
-        self._use_gradient_checkpointing = False
+        # Gradient checkpointing flag (HF-style API). Disabled by default so
+        # inference and existing tests behave identically; enabling it trades
+        # ~30% extra compute for a large activation-memory reduction during
+        # training (used by the low-VRAM 12 GB RTX 5070 Ti training path).
+        self.gradient_checkpointing = False
         for layer in self.layers:
             _ = layer.self_attn.rotary
 
     @property
     def use_gradient_checkpointing(self) -> bool:
-        return self._use_gradient_checkpointing
+        """Backward-compatible alias for :attr:`gradient_checkpointing`."""
+        return self.gradient_checkpointing
 
+    def gradient_checkpointing_enable(self) -> None:
+        """Enable gradient checkpointing (recompute layers during backward)."""
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self) -> None:
+        """Disable gradient checkpointing."""
+        self.gradient_checkpointing = False
+
+    # Backward-compatible method aliases (pre-Sub-Prompt-39 naming).
     def enable_gradient_checkpointing(self) -> None:
-        self._use_gradient_checkpointing = True
+        self.gradient_checkpointing_enable()
 
     def disable_gradient_checkpointing(self) -> None:
-        self._use_gradient_checkpointing = False
+        self.gradient_checkpointing_disable()
 
     # ------------------------------------------------------------------
     # Forward pass
@@ -742,6 +757,15 @@ class CopperForCausalLM(nn.Module):
         # Pass through decoder layers - causality handled entirely by
         # CopperAttention.is_causal (no explicit attention_mask needed).
         presents = [] if use_cache else None
+        # Gradient checkpointing applies ONLY during training and NEVER with a
+        # KV cache (past_key_values is None and use_cache is False), so
+        # inference and generation behaviour are bit-identical to before.
+        use_grad_ckpt = (
+            self.gradient_checkpointing
+            and self.training
+            and past_key_values is None
+            and not use_cache
+        )
         for idx, layer in enumerate(self.layers):
             kwargs: dict[str, Any] = {
                 "hidden_states": hidden_states,
@@ -750,7 +774,7 @@ class CopperForCausalLM(nn.Module):
             if past_key_values is not None:
                 kwargs["past_key_value"] = past_key_values[idx]
 
-            if self._use_gradient_checkpointing and self.training:
+            if use_grad_ckpt:
                 _layer = layer
 
                 def _checkpoint_fn(hs, layer=_layer):
@@ -758,10 +782,13 @@ class CopperForCausalLM(nn.Module):
                         hs, attention_mask=None, past_key_value=None, use_cache=False
                     )
 
+                # use_reentrant=False: non-reentrant checkpointing backprops
+                # cleanly into parameters even when no positional input
+                # carries requires_grad, and supports tuple outputs.
                 out_tuple = torch.utils.checkpoint.checkpoint(
                     _checkpoint_fn,
                     kwargs["hidden_states"],
-                    use_reentrant=True,
+                    use_reentrant=False,
                 )
                 hidden_states = (
                     out_tuple[0] if isinstance(out_tuple, tuple) else out_tuple
