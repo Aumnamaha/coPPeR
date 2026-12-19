@@ -13,6 +13,7 @@ Tests:
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -523,3 +524,236 @@ class TestSchemaValidation:
         fenced = '```json\n{"tool": "apply_heading_style", "args": {"level": "2"}}\n```'
         valid, reason = validate_teacher_output("editor_tool_call", fenced)
         assert valid, f"Should accept JSON in code fence: {reason}"
+
+
+# ---------------------------------------------------------------------------
+# coPPeR-2B: N-Gram table, MTP head, backward compatibility & presets
+# ---------------------------------------------------------------------------
+
+
+def _tiny_2b_config():
+    """Tiny coPPeR-2B config for fast CPU unit tests."""
+    _add_src_to_path()
+    from src.model import CopperConfig
+
+    return CopperConfig(
+        vocab_size=1000,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        arch="copper-2b",
+        use_ngram_table=True,
+        ngram_num_buckets=1024,
+        ngram_dim=32,
+        ngram_orders=(2, 3),
+        ngram_offload_cpu=True,
+        mtp_steps=1,
+        mtp_loss_weight=0.3,
+    )
+
+
+class TestCopper2BBackwardCompat:
+    """Default CopperConfig must stay 100% backward-compatible with 1B."""
+
+    def test_default_param_count_exact(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        assert CopperConfig().count_parameters() == 992_563_200
+
+    def test_default_breakdown_has_no_2b_components(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        cfg = CopperConfig()
+        assert cfg.arch == "copper-1b"
+        bd = cfg.parameter_breakdown()
+        assert bd["ngram_table_params"] == 0
+        assert bd["ngram_projection_params"] == 0
+        assert bd["mtp_params"] == 0
+        assert bd["gpu_active_params"] == bd["total_params"] == bd["backbone_params"]
+
+    def test_default_model_has_no_ngram_or_mtp_modules(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig, CopperForCausalLM
+
+        cfg = CopperConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=32,
+        )
+        model = CopperForCausalLM(cfg)
+        assert model.ngram_table is None
+        assert model.mtp_head is None
+        keys = list(model.state_dict().keys())
+        assert not any("ngram" in k for k in keys)
+        assert not any("mtp" in k for k in keys)
+
+
+class TestCopper2BParameterBreakdown:
+    """Exact analytical parameter counts for the copper_2b() preset."""
+
+    def test_copper_2b_exact_breakdown(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        cfg = CopperConfig.copper_2b()
+        assert cfg.arch == "copper-2b"
+        bd = cfg.parameter_breakdown()
+        assert bd["backbone_params"] == 992_563_200
+        assert bd["ngram_table_params"] == 1_073_741_824
+        assert bd["ngram_projection_params"] == 788_480
+        assert bd["mtp_params"] == 36_576_768
+        assert bd["gpu_active_params"] == 1_029_928_448
+        assert bd["total_params"] == 2_103_670_272
+        assert cfg.count_parameters() == bd["total_params"]
+
+    def test_copper_2b_within_2b_4b_cap(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig
+
+        total = CopperConfig.copper_2b().count_parameters()
+        assert 2_000_000_000 <= total <= 4_000_000_000
+
+
+class TestNGramEmbeddingTable:
+    """Causal invariance, CPU offload, and gradient flow for the n-gram table."""
+
+    def test_causal_invariance(self) -> None:
+        """Changing token at t=5 must not alter embeddings at t<=4."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(0)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        # Zero-init gate would zero the whole output; fill it so lookups matter.
+        model.ngram_table.gate.data.fill_(0.5)
+
+        ids = torch.randint(1, 1000, (1, 12))
+        ids_changed = ids.clone()
+        ids_changed[0, 5] = (int(ids[0, 5]) + 7) % 999 + 1
+        assert not torch.equal(ids, ids_changed)
+
+        with torch.no_grad():
+            out_a = model.ngram_table(ids)
+            out_b = model.ngram_table(ids_changed)
+
+        # Positions <= 4 depend only on tokens <= 4 -> identical embeddings
+        assert torch.allclose(out_a[0, :5], out_b[0, :5], atol=1e-6)
+        # Position 5 consumes the changed token -> must differ
+        assert (out_a[0, 5] - out_b[0, 5]).abs().sum().item() > 1e-4
+
+    def test_cpu_offload_and_gradient_flow(self) -> None:
+        """Table stays on CPU through .to(); grads reach table and MTP head."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(1)
+        model = CopperForCausalLM(_tiny_2b_config())
+        target = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model.to(target)
+
+        assert model.ngram_table.table.weight.device.type == "cpu"
+        assert model.embed_tokens.weight.device.type == target.type
+
+        model.train()
+        # Gate is zero-init by design (stable early training); fill it so
+        # gradients can actually flow back into the CPU n-gram table.
+        model.ngram_table.gate.data.fill_(0.5)
+        ids = torch.randint(1, 1000, (1, 16), device=target)
+        out = model(input_ids=ids, labels=ids, return_mtp=True)
+        assert out["loss"] is not None and torch.isfinite(out["loss"])
+        mtp_logits = out["mtp_logits"]
+        assert mtp_logits.shape == (1, 15, 1000)
+        mtp_loss = torch.nn.functional.cross_entropy(
+            mtp_logits[:, :-1].reshape(-1, 1000), ids[:, 2:].reshape(-1)
+        )
+        (out["loss"] + 0.3 * mtp_loss).backward()
+
+        assert model.ngram_table.table.weight.grad is not None
+        assert model.ngram_table.table.weight.grad.abs().sum().item() > 0
+        assert model.mtp_head.proj[0].weight.grad.abs().sum().item() > 0
+        assert model.mtp_head.layers[0].mlp.down_proj.weight.grad.abs().sum().item() > 0
+
+    def test_generate_with_mtp_requires_mtp_head(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperConfig, CopperForCausalLM
+
+        cfg = CopperConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=32,
+        )
+        model = CopperForCausalLM(cfg)
+        model.eval()
+        with pytest.raises(ValueError):
+            model.generate_with_mtp(torch.randint(1, 64, (1, 4)))
+
+
+class TestMTPHead:
+    """MTP logits shape, speculative-vs-greedy equivalence, and save/load."""
+
+    def test_mtp_logits_shape_finite(self) -> None:
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(2)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        ids = torch.randint(1, 1000, (2, 16))
+        with torch.no_grad():
+            out = model(input_ids=ids, return_mtp=True)
+        assert out["mtp_logits"].shape == (2, 15, 1000)
+        assert torch.all(torch.isfinite(out["mtp_logits"]))
+
+    def test_generate_with_mtp_matches_greedy_generate(self) -> None:
+        """Self-speculative MTP decoding must match standard greedy exactly."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        for seed in (0, 1, 2):
+            torch.manual_seed(seed)
+            ids = torch.randint(1, 999, (1, 6))
+            plain = model.generate(ids, max_new_tokens=10, eos_token_id=999)
+            spec = model.generate_with_mtp(ids, max_new_tokens=10, eos_token_id=999)
+            assert torch.equal(plain, spec), f"Mismatch for seed {seed}"
+
+    def test_save_load_roundtrip_copper_2b(self, tmp_path) -> None:
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(3)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        save_dir = tmp_path / "copper2b_ckpt"
+        model.save_pretrained(save_dir)
+
+        cfg_json = json.loads((save_dir / "config.json").read_text(encoding="utf-8"))
+        assert cfg_json["arch"] == "copper-2b"
+        assert cfg_json["use_ngram_table"] is True
+        assert cfg_json["mtp_steps"] == 1
+
+        reloaded = CopperForCausalLM.from_pretrained(
+            save_dir, device="cpu", dtype=torch.float32
+        )
+        reloaded.eval()
+        ids = torch.randint(1, 1000, (1, 8))
+        with torch.no_grad():
+            out_a = model(input_ids=ids, return_mtp=True)
+            out_b = reloaded(input_ids=ids, return_mtp=True)
+        assert torch.allclose(out_a["logits"], out_b["logits"], atol=1e-5)
+        assert torch.allclose(out_a["mtp_logits"], out_b["mtp_logits"], atol=1e-5)

@@ -244,6 +244,28 @@ def load_checkpoint(
 # ---------------------------------------------------------------------------
 
 
+def _build_optimizer(model, lr: float) -> torch.optim.Optimizer:
+    """Build AdamW with ``fused=True`` only when ALL parameters live on CUDA.
+
+    The coPPeR-2B n-gram embedding table can be CPU-offloaded
+    (``ngram_offload_cpu=True``); fused AdamW does not support CPU
+    parameters, so we fall back to the unfused implementation in that case.
+    All-CUDA (copper-1b) behaviour is unchanged.
+    """
+    params = list(model.parameters())
+    use_fused = all(p.is_cuda for p in params)
+    return torch.optim.AdamW(params, lr=lr, fused=use_fused)
+
+
+def _model_has_mtp(model) -> bool:
+    """True when the model exposes an MTP head (copper-2b with mtp_steps > 0).
+
+    Duck-typed models (e.g. lightweight test oracles) without an ``mtp_head``
+    attribute keep working: they are called without ``return_mtp``.
+    """
+    return getattr(getattr(model, "mtp_head", None), "mtp_steps", 0) > 0
+
+
 def train_step_causal_lm(model, batch_x, batch_y, optimizer, grad_accum_steps):
     """Single training step for causal LM pretraining.
 
@@ -251,11 +273,28 @@ def train_step_causal_lm(model, batch_x, batch_y, optimizer, grad_accum_steps):
     sequence of length ``seq_len`` (see :class:`PretrainDataset`). The shift
     is applied exactly once here: ``logits[:, :-1]`` predicts
     ``batch_y[:, 1:]``, i.e. position *t* is trained to predict token *t+1*.
+
+    When the model has an MTP head (``mtp_steps > 0``), the MTP auxiliary
+    cross-entropy (position *t* predicts token *t+2*) is added weighted by
+    ``mtp_loss_weight`` BEFORE grad-accum scaling; the returned scalar is
+    main + weighted-MTP loss (still unscaled).
     """
-    logits = model(input_ids=batch_x)["logits"]
+    if _model_has_mtp(model):
+        out = model(input_ids=batch_x, return_mtp=True)
+    else:
+        out = model(input_ids=batch_x)
+    logits = out["logits"]
     shift_logits = logits[:, :-1, :].reshape(-1, logits.size(-1))
     shift_labels = batch_y[:, 1:].reshape(-1)
     raw_loss = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+    mtp_logits = out.get("mtp_logits")
+    if mtp_logits is not None:
+        # MTP position t predicts token t+2; drop the final position whose
+        # target (token index S) lies outside the sequence.
+        mtp_pred = mtp_logits[:, :-1, :].reshape(-1, mtp_logits.size(-1))
+        mtp_targ = batch_y[:, 2:].reshape(-1)
+        mtp_loss = F.cross_entropy(mtp_pred, mtp_targ, ignore_index=-100)
+        raw_loss = raw_loss + model.config.mtp_loss_weight * mtp_loss
     # Backward uses the grad-accum-scaled loss; the RETURNED scalar is the
     # true unscaled micro-batch mean cross-entropy (same scale as
     # evaluate_copper.py), independent of grad_accum_steps.
@@ -270,7 +309,10 @@ def train_step_sft(model, batch_x, batch_y, optimizer, grad_accum_steps):
     # we compute manually here to control gradient accumulation.
 
     # Manual loss computation to match the model's internal logic
-    full_logits = model(input_ids=batch_x)
+    if _model_has_mtp(model):
+        full_logits = model(input_ids=batch_x, return_mtp=True)
+    else:
+        full_logits = model(input_ids=batch_x)
     logits_sft = full_logits["logits"]
     shift_logits = logits_sft[:, :-1, :].reshape(-1, logits_sft.size(-1))
     shift_labels = batch_y[:, 1:].reshape(-1).to(shift_logits.device)
@@ -284,6 +326,15 @@ def train_step_sft(model, batch_x, batch_y, optimizer, grad_accum_steps):
         raw_loss = F.cross_entropy(
             shift_logits[valid_mask], shift_labels[valid_mask], ignore_index=-100
         )
+    mtp_logits = full_logits.get("mtp_logits")
+    if mtp_logits is not None:
+        # MTP auxiliary loss: position t predicts token t+2 (masked labels).
+        mtp_pred = mtp_logits[:, :-1, :].reshape(-1, mtp_logits.size(-1))
+        mtp_targ = batch_y[:, 2:].reshape(-1)
+        mtp_mask = mtp_targ != -100
+        if mtp_mask.any():
+            mtp_loss = F.cross_entropy(mtp_pred[mtp_mask], mtp_targ[mtp_mask])
+            raw_loss = raw_loss + model.config.mtp_loss_weight * mtp_loss
     # Backward uses the grad-accum-scaled loss; the RETURNED scalar is the
     # true unscaled micro-batch mean cross-entropy (see train_step_causal_lm).
     scaled_loss = raw_loss / grad_accum_steps
@@ -328,7 +379,7 @@ def run_stage_pretrain(
         dataset, batch_size=batch_size, shuffle=True, num_workers=0
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, fused=True)
+    optimizer = _build_optimizer(model, lr)
     total_steps = steps
     warmup_steps = max(10, int(steps * 0.05))
     scheduler = CosineWarmupScheduler(optimizer, total_steps, warmup_steps)
@@ -469,7 +520,7 @@ def run_stage_sft(
         dataset, batch_size=batch_size, shuffle=True, num_workers=0
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, fused=True)
+    optimizer = _build_optimizer(model, lr)
     total_steps = steps
     warmup_steps = max(10, int(steps * 0.05))
     scheduler = CosineWarmupScheduler(optimizer, total_steps, warmup_steps)
@@ -623,28 +674,61 @@ def main() -> None:
     parser.add_argument(
         "--smoke", action="store_true", help="Run tiny 2-layer smoke test (<15s)"
     )
+    parser.add_argument(
+        "--arch",
+        choices=["copper-1b", "copper-2b"],
+        default="copper-1b",
+        help="Model architecture variant: copper-1b (default) or copper-2b "
+        "(RAM-offloaded n-gram table + MTP head).",
+    )
 
     args = parser.parse_args()
 
     # Smoke mode: use tiny config for fast verification
     if args.smoke:
         print("=== SMOKE MODE (tiny 2-layer model, 6 steps per stage) ===")
-        cfg = CopperConfig(
-            vocab_size=32768,  # match tokenizer; only +~2 MB embedding for tiny model
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            max_position_embeddings=args.seq_len,
-        )
+        if args.arch == "copper-2b":
+            # Tiny copper-2b: small n-gram table + MTP head so the smoke run
+            # completes in <1s with <50 MB extra RAM on CPU.
+            print("--- arch: copper-2b (tiny n-gram table + MTP head) ---")
+            cfg = CopperConfig(
+                vocab_size=32768,  # match tokenizer; only +~2 MB embedding for tiny model
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=args.seq_len,
+                use_ngram_table=True,
+                ngram_num_buckets=1024,
+                ngram_dim=32,
+                ngram_orders=(2, 3),
+                ngram_offload_cpu=True,
+                mtp_steps=1,
+                mtp_loss_weight=0.3,
+                arch="copper-2b",
+            )
+        else:
+            cfg = CopperConfig(
+                vocab_size=32768,  # match tokenizer; only +~2 MB embedding for tiny model
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=args.seq_len,
+            )
         # Default 0.5 GB for smoke, but respect explicit --min-free-vram-gb overrides
         if args.min_free_vram_gb >= 0:
             min_vram = max(0.5, args.min_free_vram_gb)
         else:
             min_vram = 0.5
     else:
-        cfg = CopperConfig()
+        if args.arch == "copper-2b":
+            print("--- arch: copper-2b (full n-gram table + MTP head) ---")
+            cfg = CopperConfig.copper_2b()
+        else:
+            cfg = CopperConfig()
         # Default 10.0 GB for full training, or explicit override
         if args.min_free_vram_gb >= 0:
             min_vram = args.min_free_vram_gb
@@ -663,6 +747,17 @@ def main() -> None:
     model.enable_gradient_checkpointing()
     params = model.count_parameters()
     print(f"Model: {params:,} parameters, dtype={dtype}")
+    if cfg.use_ngram_table or cfg.mtp_steps > 0:
+        breakdown = model.parameter_breakdown()
+        print(
+            "Parameter breakdown: "
+            + ", ".join(f"{k}={v:,}" for k, v in breakdown.items())
+        )
+        if cfg.ngram_offload_cpu and model.ngram_table is not None:
+            print(
+                f"n-gram table device: {model.ngram_table.table.weight.device} "
+                f"(backbone device: {device})"
+            )
 
     # Ensure checkpoint dir exists
     args.checkpoint_dir.mkdir(parents=True, exist_ok=True)

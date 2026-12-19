@@ -1,10 +1,11 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Standalone coPPeR-1B full training launcher (Windows PowerShell 5.1).
+    Standalone coPPeR full training launcher (Windows PowerShell 5.1).
 
 .DESCRIPTION
-    Trains coPPeR-1B from scratch on the repacked dataset (data/packed/),
+    Trains coPPeR (copper-1b or copper-2b via -Arch) from scratch on the
+    repacked dataset (data/packed/),
     evaluates it, exports F16 + Q8_0 GGUF v3 binaries, and runs the
     read-only readiness verifier. Designed to be run AFTER unloading
     LM Studio models so the RTX 5070 Ti (12 GB) VRAM is free:
@@ -31,10 +32,16 @@
     Stage 2 gradient accumulation micro-steps (default 2).
 .PARAMETER SkipVramCheck
     Bypass the free-VRAM safety gate (NOT recommended).
+.PARAMETER Arch
+    Model architecture variant: "copper-2b" (default; RAM-offloaded n-gram
+    table + MTP head, ~2.1B total / ~1.03B GPU active) or "copper-1b"
+    (~1B backbone only). Forwarded to train_copper.py --arch for both
+    pretrain and SFT stages.
 
 .EXAMPLE
     .\scripts\run_full_training.ps1
     .\scripts\run_full_training.ps1 -PretrainSteps 2000 -SftSteps 1000
+    .\scripts\run_full_training.ps1 -Arch copper-1b
 #>
 param(
     [int]$PretrainSteps = 1000,
@@ -43,7 +50,9 @@ param(
     [int]$GradAccum = 2,
     [int]$SftBatchSize = 4,
     [int]$SftGradAccum = 2,
-    [switch]$SkipVramCheck
+    [switch]$SkipVramCheck,
+    [ValidateSet("copper-1b", "copper-2b")]
+    [string]$Arch = "copper-2b"
 )
 
 $ErrorActionPreference = "Stop"
@@ -127,18 +136,21 @@ if ((Test-Path $CkptFinal) -and -not (Test-Path $CkptBackup)) {
 }
 
 # ---- STEP 2/6: Stage 1 pretrain ---------------------------------------------
-Invoke-Step "STEP 2/6: Stage 1 pretrain ($PretrainSteps steps)" $Python @(
+Write-Host ("Architecture: {0}" -f $Arch)
+Invoke-Step "STEP 2/6: Stage 1 pretrain ($PretrainSteps steps, arch=$Arch)" $Python @(
     "scripts/train_copper.py",
     "--stage", "pretrain",
+    "--arch", "$Arch",
     "--pretrain-steps", "$PretrainSteps",
     "--batch-size", "$BatchSize",
     "--grad-accum", "$GradAccum"
 )
 
 # ---- STEP 3/6: Stage 2 SFT (warm-start from stage-1 weights) ----------------
-Invoke-Step "STEP 3/6: Stage 2 SFT ($SftSteps steps)" $Python @(
+Invoke-Step "STEP 3/6: Stage 2 SFT ($SftSteps steps, arch=$Arch)" $Python @(
     "scripts/train_copper.py",
     "--stage", "sft",
+    "--arch", "$Arch",
     "--sft-steps", "$SftSteps",
     "--batch-size", "$SftBatchSize",
     "--grad-accum", "$SftGradAccum",

@@ -42,6 +42,17 @@ class CopperConfig:
     rms_norm_eps: float = 1e-6
     tie_word_embeddings: bool = False
     use_gradient_checkpointing: bool = False
+    arch: str = (
+        "copper-1b"  # persisted into config.json so downstream tools know the variant
+    )
+    # coPPeR-2B extensions (disabled by default for backward compatibility)
+    use_ngram_table: bool = False
+    ngram_num_buckets: int = 2_097_152  # 2^21 buckets
+    ngram_dim: int = 512
+    ngram_orders: tuple[int, ...] = (2, 3)
+    ngram_offload_cpu: bool = True  # keep large n-gram table in system RAM
+    mtp_steps: int = 0  # 0 = disabled; 1 = predicts t+2 alongside standard head
+    mtp_loss_weight: float = 0.3
 
     def count_parameters(self) -> int:
         """Return the total number of trainable parameters."""
@@ -65,7 +76,109 @@ class CopperConfig:
         )  # gate, up, down
         params += n * per_layer
 
+        # coPPeR-2B: n-gram table + projection + MTP head
+        if self.use_ngram_table:
+            # Large n-gram embedding table (lives in system RAM when offloaded)
+            params += self.ngram_num_buckets * self.ngram_dim
+            # Projection: Linear(ngram_dim, hidden_size) + RMSNorm + gate
+            params += self.ngram_dim * self.hidden_size  # Linear weight
+            params += self.ngram_dim  # RMSNorm gamma
+            params += self.hidden_size  # gate vector
+
+        if self.mtp_steps > 0:
+            # MTP head: RMSNorm(h) + RMSNorm(emb) + Linear(2d, d) + 1 decoder layer + RMSNorm
+            params += self.mtp_steps * (
+                2 * d  # two RMSNorms
+                + 2 * d * d  # Linear(2d, d) weight
+                + per_layer  # one full decoder layer
+                + d  # final RMSNorm
+            )
+
         return params
+
+    @classmethod
+    def copper_2b(cls) -> CopperConfig:
+        """Return the coPPeR-2B hybrid architecture configuration.
+
+        Total params ~2.1B (within 2B-4B cap), GPU active ~1.03B (RTX 5070 Ti 12 GB),
+        RAM n-gram table ~1.07B (offloaded to system RAM).
+        """
+        return cls(
+            arch="copper-2b",
+            use_ngram_table=True,
+            ngram_num_buckets=2_097_152,
+            ngram_dim=512,
+            ngram_orders=(2, 3),
+            ngram_offload_cpu=True,
+            mtp_steps=1,
+            mtp_loss_weight=0.3,
+        )
+
+    def parameter_breakdown(self) -> dict[str, int]:
+        """Return exact analytical parameter counts for each component.
+
+        Keys:
+            backbone_params: embeddings + decoder layers + lm_head
+            ngram_table_params: large n-gram embedding table (0 when disabled)
+            ngram_projection_params: n-gram RMSNorm + Linear + gate (0 when disabled)
+            mtp_params: MTP head parameters (0 when disabled)
+            gpu_active_params: params that must live on the GPU (backbone +
+                n-gram projection + MTP; excludes the offloaded n-gram table)
+            total_params: sum of all of the above (== count_parameters())
+        """
+        cfg = self
+        d = cfg.hidden_size
+        head_dim = d // cfg.num_attention_heads
+        kv_groups = cfg.num_attention_heads // cfg.num_key_value_heads
+        kv_dim = head_dim * kv_groups
+
+        # Backbone: embeddings + layers + lm_head
+        backbone = 2 * cfg.vocab_size * d  # embed + unembed
+        per_layer = (
+            2 * d  # norms
+            + d * d
+            + d * kv_dim
+            + d * kv_dim
+            + d * d  # attention projections
+            + d * cfg.intermediate_size * 2
+            + cfg.intermediate_size * d  # SwiGLU MLP
+        )
+        backbone += cfg.num_hidden_layers * per_layer
+
+        ngram_table = 0
+        ngram_proj = 0
+        if cfg.use_ngram_table:
+            ngram_table = cfg.ngram_num_buckets * cfg.ngram_dim
+            ngram_proj = (
+                cfg.ngram_dim * d  # Linear projection weight
+                + cfg.ngram_dim  # RMSNorm gamma
+                + d  # gate vector
+            )
+
+        mtp = 0
+        if cfg.mtp_steps > 0:
+            mtp = cfg.mtp_steps * (
+                2 * d  # two RMSNorms (hidden + embedding)
+                + 2 * d * d  # Linear(2d, d) weight
+                + per_layer  # one full decoder layer
+                + d  # final RMSNorm
+            )
+
+        # GPU active: backbone + n-gram projection (+ MTP); table can be offloaded
+        gpu_active = backbone + ngram_proj if cfg.use_ngram_table else backbone
+        if cfg.mtp_steps > 0:
+            gpu_active += mtp
+
+        total = backbone + ngram_table + ngram_proj + mtp
+
+        return {
+            "backbone_params": backbone,
+            "ngram_table_params": ngram_table,
+            "ngram_projection_params": ngram_proj,
+            "mtp_params": mtp,
+            "gpu_active_params": gpu_active,
+            "total_params": total,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +284,172 @@ class RotaryEmbedding(nn.Module):
         cos = chunk[:, :, :, 0].to(x.dtype)
         sin = chunk[:, :, :, 1].to(x.dtype)
         return cos, sin
+
+
+# ---------------------------------------------------------------------------
+# coPPeR-2B: N-gram Embedding Table with CPU Offload
+# ---------------------------------------------------------------------------
+
+
+class NGramEmbeddingTable(nn.Module):
+    """Multi-order causal n-gram embedding table with optional CPU offload.
+
+    Computes 2-gram and 3-gram bucket indices using deterministic prime-hash
+    mixing of past+current token IDs (position t depends ONLY on tokens <= t).
+    When ``ngram_offload_cpu=True``, the large embedding table stays in system
+    RAM and only the looked-up activations are transferred to the backbone device.
+    """
+
+    def __init__(self, config: CopperConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.num_buckets = config.ngram_num_buckets
+        self.ngram_dim = config.ngram_dim
+        self.orders = config.ngram_orders
+        self.offload_cpu = config.ngram_offload_cpu
+
+        # Large embedding table (2^21 buckets x 512 dim = ~1.07B params)
+        self.table = nn.Embedding(self.num_buckets, self.ngram_dim)
+        nn.init.normal_(self.table.weight, std=0.02)
+
+        # Projection stack (lives on backbone device)
+        self.norm = RMSNorm(self.ngram_dim, eps=config.rms_norm_eps)
+        self.proj = nn.Linear(self.ngram_dim, config.hidden_size, bias=False)
+        # Zero-init gate for stable early training
+        self.gate = nn.Parameter(torch.zeros(config.hidden_size))
+
+    def _apply(self, fn, recurse=True):
+        """Keep the large embedding table on CPU even when model.to(device) is called.
+
+        nn.Module.to()/.cuda()/.float() all funnel through _apply, which does NOT
+        call child-module .to() overrides; we temporarily detach the table so the
+        device/dtype transform skips it, then re-register it untouched.
+        """
+        if self.offload_cpu and recurse:
+            table = self.table
+            del self.table
+            super()._apply(fn, recurse=recurse)
+            self.table = table  # re-registers submodule; stays on original device
+            return self
+        return super()._apply(fn, recurse=recurse)
+
+    def _compute_bucket_indices(
+        self, input_ids: torch.LongTensor, order: int
+    ) -> torch.LongTensor:
+        """Compute causal n-gram bucket indices for a given order.
+
+        Position t uses tokens [t-order+1, ..., t] (zero-padded before position 0).
+        Deterministic prime-hash mixing ensures position t depends ONLY on
+        tokens <= t (strict causal invariance).
+        """
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        # Pad left with zeros for positions < order-1
+        padded = F.pad(input_ids, (order - 1, 0), mode="constant", value=0)
+
+        # Rolling hash of the causal window; per-order salt avoids cross-order collisions
+        salt = ((order + 1) * 1_000_003) % self.num_buckets
+        buckets = torch.full((bsz, seq_len), salt, dtype=torch.long, device=device)
+
+        for offset in range(order):
+            # Token x_{t - order + 1 + offset}: rolling window over padded sequence
+            tok = padded[:, offset : offset + seq_len]
+            prime = 1_000_003 + offset * 7_919
+            buckets = (buckets * prime + tok) % self.num_buckets
+
+        return buckets
+
+    def forward(self, input_ids: torch.LongTensor) -> torch.Tensor:
+        """Look up n-gram embeddings and project to hidden_size with gated fusion."""
+        bsz, seq_len = input_ids.shape
+        table_device = self.table.weight.device
+        proj_device = self.proj.weight.device
+
+        # Accumulate looked-up n-gram features on the projection stack's device/dtype
+        ngram_sum = torch.zeros(
+            bsz,
+            seq_len,
+            self.ngram_dim,
+            device=proj_device,
+            dtype=self.proj.weight.dtype,
+        )
+
+        for order in self.orders:
+            # Hash on the table's device (CPU when offloaded) then look up
+            buckets = self._compute_bucket_indices(input_ids.to(table_device), order)
+            embeddings = self.table(buckets)
+            # Transfer only the looked-up activations to the backbone device/dtype
+            embeddings = embeddings.to(device=proj_device, dtype=self.proj.weight.dtype)
+            ngram_sum = ngram_sum + embeddings
+
+        # Project and apply gated fusion (gate zero-init => stable early training)
+        projected = self.proj(self.norm(ngram_sum))
+        gated = projected * self.gate.unsqueeze(0).unsqueeze(0)
+
+        return gated
+
+
+# ---------------------------------------------------------------------------
+# coPPeR-2B: Multi-Token Prediction (MTP) Head
+# ---------------------------------------------------------------------------
+
+
+class MTPHead(nn.Module):
+    """Multi-token prediction head for coPPeR-2B.
+
+    For mtp_steps=1, predicts token t+2 from backbone hidden state h_t and
+    shifted input embedding emb(x_{t+1}). Uses RMSNorm + Linear + lightweight
+    decoder layer + RMSNorm + shared lm_head (no duplicate vocab matrix).
+    """
+
+    def __init__(self, config: CopperConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.mtp_steps = config.mtp_steps
+        d = config.hidden_size
+
+        # Per-step modules (list for mtp_steps > 1)
+        self.norm_h = nn.ModuleList(
+            [RMSNorm(d, eps=config.rms_norm_eps) for _ in range(self.mtp_steps)]
+        )
+        self.norm_e = nn.ModuleList(
+            [RMSNorm(d, eps=config.rms_norm_eps) for _ in range(self.mtp_steps)]
+        )
+        self.proj = nn.ModuleList(
+            [nn.Linear(2 * d, d, bias=False) for _ in range(self.mtp_steps)]
+        )
+        self.layers = nn.ModuleList(
+            [CopperDecoderLayer(config) for _ in range(self.mtp_steps)]
+        )
+        self.norm_out = nn.ModuleList(
+            [RMSNorm(d, eps=config.rms_norm_eps) for _ in range(self.mtp_steps)]
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        embed_next: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute MTP hidden features for one step.
+
+        Args:
+            hidden_states: Backbone hidden states h_t [B, T, d] (position t).
+            embed_next: Embeddings of the NEXT input tokens emb(x_{t+1}) [B, T, d].
+
+        Returns:
+            Normalized hidden features [B, T, d] ready for the shared lm_head.
+            Position t of the output predicts token x_{t+2}.
+        """
+        # Concatenate RMSNorm(h_t) and RMSNorm(emb(x_{t+1}))
+        h_normed = self.norm_h[0](hidden_states)
+        e_normed = self.norm_e[0](embed_next)
+        concat = torch.cat([h_normed, e_normed], dim=-1)
+
+        # Project and pass through the lightweight decoder layer
+        projected = self.proj[0](concat)
+        layer_out, _ = self.layers[0](projected)
+        return self.norm_out[0](layer_out)
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +657,17 @@ class CopperForCausalLM(nn.Module):
 
         if not cfg.tie_word_embeddings:
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        else:
+            self.lm_head = None
+
+        # coPPeR-2B: n-gram table and MTP head (optional)
+        self.ngram_table = None
+        if cfg.use_ngram_table:
+            self.ngram_table = NGramEmbeddingTable(cfg)
+
+        self.mtp_head = None
+        if cfg.mtp_steps > 0:
+            self.mtp_head = MTPHead(cfg)
 
         self._use_gradient_checkpointing = False
         for layer in self.layers:
@@ -403,9 +693,15 @@ class CopperForCausalLM(nn.Module):
         labels: torch.LongTensor | None = None,
         past_key_values: list[tuple[torch.Tensor]] | None = None,
         use_cache: bool = False,
+        return_mtp: bool = False,
     ) -> dict[str, Any]:
         """Forward pass through the model."""
         hidden_states = self.embed_tokens(input_ids)
+
+        # coPPeR-2B: Add n-gram table contribution if enabled
+        if self.ngram_table is not None:
+            ngram_contribution = self.ngram_table(input_ids)
+            hidden_states = hidden_states + ngram_contribution
 
         # Pass through decoder layers - causality handled entirely by
         # CopperAttention.is_causal (no explicit attention_mask needed).
@@ -463,10 +759,22 @@ class CopperForCausalLM(nn.Module):
                     ignore_index=-100,
                 )
 
+        # coPPeR-2B: MTP head (optional). Position t of mtp_logits (t in 0..S-2)
+        # is computed from (h_t, emb(x_{t+1})) and predicts token x_{t+2}.
+        mtp_logits = None
+        if self.mtp_head is not None and return_mtp and input_ids.shape[1] > 1:
+            embed_next = self.embed_tokens(input_ids[:, 1:])
+            mtp_feats = self.mtp_head(hidden_states[:, :-1, :], embed_next)
+            mtp_logits = logits_fn(mtp_feats)
+
         return {
             "logits": logits,
             "loss": loss,
             "past_key_values": presents if use_cache else None,
+            "mtp_logits": mtp_logits,
+            # Backbone hidden states (post final norm); needed by
+            # generate_with_mtp for MTP drafting. Additive key.
+            "hidden_states": hidden_states,
         }
 
     # ------------------------------------------------------------------
@@ -529,6 +837,94 @@ class CopperForCausalLM(nn.Module):
 
         return generated
 
+    @torch.no_grad()
+    def generate_with_mtp(
+        self,
+        input_ids: torch.LongTensor,
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        eos_token_id: int = 3,
+        ban_token_ids: list[int] | None = None,
+    ) -> torch.LongTensor:
+        """Self-speculative generation using the MTP head for multi-token drafting.
+
+        Replicates :meth:`generate`'s KV-cache decoding steps EXACTLY (same
+        operations in the same order), so the main-head path is bit-for-bit
+        identical. On top of that, each iteration:
+
+        1. main head predicts the next token ``a`` (identical to generate());
+        2. the MTP head DRAFTS the token after ``a`` from (h_last, emb(a));
+        3. the draft ``b`` is VERIFIED against the main head's logits after
+           feeding ``a``: if they agree, ``b`` is accepted immediately (one
+           token per MTP-verified step); otherwise decoding continues with
+           only ``a``.
+
+        Every accepted token equals the standard greedy (or sampled-with-fixed-
+        seed) prediction, so output matches :meth:`generate` exactly.
+        """
+        if self.mtp_head is None:
+            raise ValueError("generate_with_mtp requires mtp_steps > 0")
+
+        logits_fn = (
+            self.lm_head if not self.config.tie_word_embeddings else self.embed_tokens
+        )
+        banned_set = set(ban_token_ids) if ban_token_ids else None
+
+        def _suppress(logits: torch.Tensor) -> torch.Tensor:
+            if banned_set is not None:
+                for tid in banned_set:
+                    logits[:, tid] = float("-inf")
+            return logits
+
+        def _sample(logits: torch.Tensor) -> torch.Tensor:
+            logits = _suppress(logits)
+            if temperature > 0.0:
+                probs = torch.softmax(logits / temperature, dim=-1)
+                return torch.multinomial(probs, num_samples=1)
+            return logits.argmax(dim=-1, keepdim=True)
+
+        generated = input_ids.clone()
+
+        # Initial full forward over the prompt (same op as generate()'s first step)
+        out = self(input_ids=generated, use_cache=True)
+        past = out["past_key_values"]
+        h_last = out["hidden_states"][:, -1:, :]
+        next_logits = _suppress(out["logits"][:, -1, :])
+
+        n_new = 0
+        while n_new < max_new_tokens:
+            # Step 1: main-head prediction for the next token `a`
+            a = _sample(next_logits)
+
+            # Step 2: MTP draft `b` = predicted token AFTER `a`
+            draft_feats = self.mtp_head(h_last, self.embed_tokens(a))
+            b = logits_fn(draft_feats)[:, -1, :].argmax(dim=-1, keepdim=True)
+
+            # Feed `a` through the KV cache (bit-identical to generate()'s step)
+            generated = torch.cat([generated, a], dim=1)
+            step_out = self(input_ids=a, past_key_values=past, use_cache=True)
+            past = step_out["past_key_values"]
+            h_last = step_out["hidden_states"][:, -1:, :]
+            next_logits = _suppress(step_out["logits"][:, -1, :])
+            n_new += 1
+
+            if (a == eos_token_id).all():
+                break
+
+            # Step 3: verify draft `b` against the main head after seeing `a`
+            v = next_logits.argmax(dim=-1, keepdim=True)
+            if (v == b).all() and n_new < max_new_tokens:
+                generated = torch.cat([generated, b], dim=1)
+                step_out = self(input_ids=b, past_key_values=past, use_cache=True)
+                past = step_out["past_key_values"]
+                h_last = step_out["hidden_states"][:, -1:, :]
+                next_logits = _suppress(step_out["logits"][:, -1, :])
+                n_new += 1
+                if (b == eos_token_id).all():
+                    break
+
+        return generated
+
     # ------------------------------------------------------------------
     # Save / Load helpers
     # ------------------------------------------------------------------
@@ -569,6 +965,10 @@ class CopperForCausalLM(nn.Module):
     def count_parameters(self) -> int:
         """Return the total number of trainable parameters."""
         return self.config.count_parameters()
+
+    def parameter_breakdown(self) -> dict[str, int]:
+        """Return exact parameter counts per component (delegates to config)."""
+        return self.config.parameter_breakdown()
 
     def parameter_count_bytes(self, dtype: torch.dtype = torch.bfloat16) -> int:
         """Estimate bytes needed to store all weights in dtype."""

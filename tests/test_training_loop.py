@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -780,3 +782,76 @@ class TestGradAccumLossScale:
         )
         assert result["start_loss"] == pytest.approx(math.log(64), rel=0.2)
         assert result["start_loss"] < 2.0 * math.log(64)
+
+
+class TestSmokeTrainingCopper2B:
+    """--arch copper-2b smoke training (tiny n-gram table + MTP head)."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path):
+        self.out_dir = str(tmp_path / "packed_smoke_2b")
+        Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        import shutil
+
+        for fname in [
+            "pretrain_train.bin",
+            "sft_train_inputs.bin",
+            "sft_train_labels.bin",
+        ]:
+            src = Path(f"data/packed/{fname}")
+            if src.exists():
+                shutil.copy2(src, str(Path(self.out_dir) / fname))
+
+    def _run_smoke(self, stage: str, ckpt_dir: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(
+                    Path(__file__).resolve().parent.parent
+                    / "scripts"
+                    / "train_copper.py"
+                ),
+                "--stage",
+                stage,
+                "--smoke",
+                "--arch",
+                "copper-2b",
+                "--packed-dir",
+                self.out_dir,
+                "--checkpoint-dir",
+                ckpt_dir,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+    def _assert_2b_config_saved(self, ckpt_dir: str) -> None:
+        cfg_path = Path(ckpt_dir) / "copper_1b_final" / "config.json"
+        assert cfg_path.exists(), f"Missing {cfg_path}"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert cfg["arch"] == "copper-2b"
+        assert cfg["use_ngram_table"] is True
+        assert cfg["mtp_steps"] == 1
+
+    def test_smoke_copper2b_pretrain(self, tmp_path):
+        ckpt_dir = str(tmp_path / "smoke_2b_pretrain")
+        result = self._run_smoke("pretrain", ckpt_dir)
+        assert result.returncode == 0, f"Pretrain smoke failed: {result.stderr}"
+        self._assert_2b_config_saved(ckpt_dir)
+        assert "copper-2b" in result.stdout
+        match = re.search(r"end_loss=([0-9.]+)", result.stdout)
+        assert match is not None, f"No end_loss in summary: {result.stdout}"
+        end_loss = float(match.group(1))
+        assert end_loss > 0.0 and math.isfinite(end_loss)
+
+    def test_smoke_copper2b_sft(self, tmp_path):
+        ckpt_dir = str(tmp_path / "smoke_2b_sft")
+        result = self._run_smoke("sft", ckpt_dir)
+        assert result.returncode == 0, f"SFT smoke failed: {result.stderr}"
+        self._assert_2b_config_saved(ckpt_dir)
+        match = re.search(r"end_loss=([0-9.]+)", result.stdout)
+        assert match is not None, f"No end_loss in summary: {result.stdout}"
+        end_loss = float(match.group(1))
+        assert end_loss > 0.0 and math.isfinite(end_loss)
