@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            label: macOS arm64
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - platform: windows-latest
+            label: Windows x64
+            target: ""
+            args: ""
+          - platform: ubuntu-22.04
+            label: Linux x64
+            target: ""
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+          prefix-key: release-${{ matrix.platform }}-${{ matrix.target || 'native' }}
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "coPPeR Desktop ${{ github.ref_name }}"
+          releaseBody: |
+            Automated cross-platform build of **coPPeR Desktop** (Tauri v2).
+
+            Installers produced:
+            - **Windows x64**: `*_x64-setup.exe` (NSIS) and `*_x64_en-US.msi` (WiX)
+            - **macOS arm64**: `*_aarch64.dmg` and `*_aarch64.app.tar.gz`
+            - **Linux x64**: `*_amd64.deb`, `*-1.x86_64.rpm`, and `*_amd64.AppImage`
+
+            **macOS (Gatekeeper)**: the app is unsigned; if macOS blocks the
+            first launch, clear the quarantine attribute after installing:
+
+            ```
+            xattr -cr "/Applications/coPPeR Desktop.app"
+            ```
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
