@@ -195,6 +195,96 @@ class TestWorkspaceBridge:
         assert result.get("filename") is None
 
 
+class TestWorkspaceProtocolAPI:
+    """Verify 5-rule protocol endpoints exposed by app/workspace_app.py."""
+
+    def test_protocol_inspect_returns_structured_report(self, tmp_path):
+        """POST /api/protocol/inspect returns a Rule-1 structured report."""
+        from fastapi.testclient import TestClient
+
+        from app.workspace_app import app as ws_app
+
+        doc = tmp_path / "report.md"
+        doc.write_text("# Title\n\n## Intro\n\nhello world\n", encoding="utf-8")
+
+        client = TestClient(ws_app)
+        resp = client.post("/api/protocol/inspect", json={"path": str(doc)})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["exists"] is True
+        assert body["editable"] is True
+        assert body["doc_type"] == "markdown"
+        assert body["headings"] == ["Title", "Intro"]
+
+    def test_protocol_inspect_missing_file_returns_404(self):
+        """POST /api/protocol/inspect returns 404 for a nonexistent path."""
+        from fastapi.testclient import TestClient
+
+        from app.workspace_app import app as ws_app
+
+        client = TestClient(ws_app)
+        resp = client.post(
+            "/api/protocol/inspect", json={"path": "/nonexistent/no_such_file.md"}
+        )
+        assert resp.status_code == 404
+
+    def test_protocol_apply_backup_verify_and_content(self, tmp_path):
+        """POST /api/protocol/apply creates a dated backup, edits, and verifies."""
+        from fastapi.testclient import TestClient
+
+        from app.workspace_app import app as ws_app
+
+        doc = tmp_path / "notes.md"
+        doc.write_text("# Draft\n\nalpha beta\n", encoding="utf-8")
+
+        client = TestClient(ws_app)
+        resp = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(doc),
+                "edit_spec": {
+                    "operation": "replace",
+                    "find": "alpha beta",
+                    "replace": "alpha gamma",
+                },
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "applied"
+        assert body["verification_status"] == "verified"
+        assert body["backup_path"] is not None
+        backup = Path(body["backup_path"])
+        assert backup.exists()
+        assert "_backup_" in backup.name
+        assert "alpha beta" in backup.read_text(encoding="utf-8")
+        assert "alpha gamma" in doc.read_text(encoding="utf-8")
+
+    def test_protocol_apply_refuses_dwg_binary(self, tmp_path):
+        """POST /api/protocol/apply refuses .dwg CAD binaries without writing."""
+        from fastapi.testclient import TestClient
+
+        from app.workspace_app import app as ws_app
+
+        dwg = tmp_path / "plan.dwg"
+        original = b"AC1027\x00\x01\x02binary-cad-payload"
+        dwg.write_bytes(original)
+
+        client = TestClient(ws_app)
+        resp = client.post(
+            "/api/protocol/apply",
+            json={
+                "path": str(dwg),
+                "edit_spec": {"operation": "replace", "find": "a", "replace": "b"},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "refused_binary"
+        assert body["backup_path"] is None
+        assert dwg.read_bytes() == original
+
+
 class TestSSEStreamingContract:
     """Verify SSE streaming response format contract for /v1/chat/completions."""
 

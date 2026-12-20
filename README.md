@@ -1,12 +1,12 @@
 # coPPeR — Custom Causal Transformer for Screen-Aware Document Editing
 
-**Personal ~1B parameter causal Transformer** built from scratch in PyTorch for local document intelligence, span-level editing, structured extraction, and Windows screen-aware cursor assistance.
+**Personal ~2B parameter hybrid causal Transformer** built from scratch in PyTorch for local document intelligence, span-level editing, structured extraction, and Windows screen-aware cursor assistance.
 
 ---
 
 ## Overview
 
-coPPeR is a **992,563,200-parameter** causal language model (`CopperForCausalLM`) implemented entirely from scratch — no Hugging Face `transformers` dependency. It follows the Llama/Mistral architectural family with RMSNorm pre-normalization, RoPE rotary embeddings, grouped-query attention (GQA), and SwiGLU feed-forward networks.
+coPPeR is a **2,103,670,272-parameter hybrid** causal language model (`CopperForCausalLM`) implemented entirely from scratch — no Hugging Face `transformers` dependency. It follows the Llama/Mistral architectural family with RMSNorm pre-normalization, RoPE rotary embeddings, grouped-query attention (GQA), and SwiGLU feed-forward networks, extended with a **1,073,741,824-parameter 2/3-gram n-gram embedding table offloaded to system RAM** and a multi-token-prediction (MTP) head. Only **1,029,928,448 parameters are GPU-active**, so the full hybrid model runs on a 12 GB RTX 5070 Ti laptop GPU (measured inference peak VRAM: 2.39 GiB).
 
 The project provides a complete pipeline:
 1. **Synthetic document generation** via teacher model distillation
@@ -35,31 +35,45 @@ The project provides a complete pipeline:
 | `rope_theta` | 100,000.0 |
 | `rms_norm_eps` | 1e-6 |
 | `tie_word_embeddings` | False (untied) |
-| **Total Parameters** | **992,563,200** |
+| Backbone Parameters | 992,563,200 |
+
+### coPPeR-2B Hybrid Parameter Budget (measured)
+
+| Component | Parameters | Residence |
+|---|---|---|
+| GQA/SwiGLU transformer backbone | 992,563,200 | GPU (active) |
+| MTP t+2 head | 36,576,768 | GPU (active) |
+| N-gram projection | 788,480 | GPU (active) |
+| **GPU-active subtotal** | **1,029,928,448** | VRAM |
+| 2/3-gram n-gram embedding table | 1,073,741,824 | System RAM (offloaded) |
+| **Total** | **2,103,670,272** | — |
 
 ### Training Metrics
 
-#### Stage 1 — Pre-training
-- Steps: 1,000
-- Tokens processed: ~552,960
-- Average loss: 4.7891
-- Peak VRAM (RTX 5070 Ti): 8.46 GB
-- Precision: `torch.bfloat16`
+#### Stage 1 — Pre-training (coPPeR-2B, measured)
+- Steps: 2,000
+- Packed tokens processed: 9.67M
+- Loss: 13.75 → 0.2281
+- Validation pre-training perplexity: **1.3544**
 
-#### Stage 2 — SFT Distillation
-- Steps: 600
-- Teacher-distilled records: ~1,432
-- Average loss: 0.4781
-- Peak VRAM (RTX 5070 Ti): 8.67 GB
+#### Stage 2 — SFT Distillation (coPPeR-2B, measured)
+- Steps: 1,000
+- Teacher-distilled records: 3,032
+- Loss: 15.52 → 1.0477
+- SFT eval loss: **0.9732**
 - Tasks: `json_extraction`, `cursor_span_edit`, `editor_tool_call`, `grounded_qa_not_found`
+
+#### Inference (RTX 5070 Ti 12 GB, measured CUDA probes)
+- Peak VRAM: 2,447.2 MB (~2.39 GiB)
+- Throughput: ~26–31 tok/s
 
 ### Export Artifacts
 
 | Artifact | Format | Size | Path |
 |---|---|---|---|
-| HuggingFace-compatible model | `.safetensors` + `config.json` + `tokenizer.json` | ~1.9 GB | `exports/copper-1b-hf/` |
-| GGUF v3 F16 | GGUF binary | ~1.9 GB | `exports/copper-1b-f16.gguf` |
-| GGUF v3 Q8_0 | GGUF binary (quantized) | 555.52 MB | `exports/copper-1b-q8_0.gguf` |
+| HuggingFace-compatible model | `.safetensors` + `config.json` + `tokenizer.json` | — | `exports/copper-1b-hf/` |
+| GGUF v3 F16 | GGUF binary | 2.01 GB (2,008,548,128 B) | `exports/copper-1b-f16.gguf` |
+| GGUF v3 Q8_0 | GGUF binary (quantized) | 1.16 GB (1,162,150,688 B) | `exports/copper-1b-q8_0.gguf` |
 
 ---
 
@@ -76,7 +90,7 @@ coPPeR/
 ├── src/                    # Core model implementation
 │   ├── __init__.py
 │   ├── data_schemas.py     # Pydantic schemas for distillation outputs
-│   ├── model.py            # CopperForCausalLM, CopperConfig (992M params)
+│   ├── model.py            # CopperForCausalLM, CopperConfig (2.1B hybrid params)
 │   └── tokenizer_wrapper.py  # Custom BPE tokenizer wrapper
 
 ├── scripts/                # Training & pipeline scripts
@@ -93,10 +107,12 @@ coPPeR/
 ├── app/                    # Desktop overlay + inference server
 │   ├── __init__.py
 │   ├── editor_bridge.py       # Windows clipboard/UI automation bridge
+│   ├── document_protocol.py   # Deterministic 5-rule document review/editing engine
 │   ├── inference_server.py    # FastAPI OpenAI-compatible server (127.0.0.1:8088)
+│   ├── workspace_app.py       # Native WebView2 workspace host + protocol API
 │   └── desktop_overlay.py     # tkinter floating command bar (Ctrl+Alt+Space)
 
-├── tests/                  # 109+ unit/integration tests
+├── tests/                  # 411 unit/integration tests
 │   ├── __init__.py
 │   ├── test_env_smoke.py          # Environment & import smoke tests
 │   ├── test_data_pipeline.py      # Data pipeline + UTF-8 subprocess fix
@@ -203,7 +219,7 @@ python app/desktop_overlay.py
 ## Testing & Linting
 
 ```powershell
-# Run full test suite (109+ tests)
+# Run full test suite (411 tests)
 & "C:\Users\Aum Namaha\Documents\Proj\coPPeR\build\.venv\Scripts\python.exe" -m pytest -v
 
 # Linting
@@ -349,6 +365,34 @@ See [`LICENSE`](LICENSE) for full terms.
 | `GET` | `/api/models` | Return active profile + all configured profiles |
 | `POST` | `/api/models/select` | Switch active model profile live |
 | `POST` | `/api/models/arc-bundle` | Generate Intel Arc A750 deployment bundle |
+
+### 5-Rule Document Protocol (deterministic — no model required)
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/api/protocol/inspect` | Rule 1 — inspect a document's full structure (headings, tables, sheets, formulas, page count, metadata) before any edit |
+| `POST` | `/api/protocol/apply` | Rules 1–5 — inspect → dated backup (`name_backup_YYYY-MM-DD.ext`) → structure-preserving edit → post-save verification → optional mirror SHA-256 sync |
+
+The same endpoints are served by both the inference server (`app.inference_server`) and the workspace host app (`app.workspace_app`), backed by `app/document_protocol.py`:
+
+1. **Read before editing** — full structural inspection first.
+2. **Always back up first** — dated backup before any write; never silently overwrite a backup.
+3. **Preserve structure** — `.docx` styles/tables preserved, `.xlsx` formulas protected (`refused_formula_overwrite` unless `allow_formula_overwrite=true`), direct `.pdf` body edits refused when a source document exists, `.dwg`/`.rvt`/binary CAD formats never edited.
+4. **Verify after saving** — re-open the file, confirm the change, and emit a changelog (backup filename, exact changes, verification status).
+5. **Multi-location sync** — optional `mirror_dir` copy with SHA-256 checksum verification.
+
+```powershell
+# Inspect before editing
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8088/api/protocol/inspect `
+  -ContentType 'application/json' -Body '{"path": "C:\\docs\\report.md"}'
+
+# Apply payload schema for /api/protocol/apply:
+#   {"path": "...", "edit_spec": {"operation": "replace", "find": "...", "replace": "..."},
+#    "backup_dir": null, "mirror_dir": null, "allow_formula_overwrite": false}
+
+# Launch the workspace host (also exposes the protocol endpoints)
+python app/workspace_app.py
+```
 
 ---
 

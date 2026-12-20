@@ -179,6 +179,114 @@ class WorkspaceBridge:
 
 
 # ---------------------------------------------------------------------------
+# 5-Rule Document Protocol API — thin wrappers over app.document_protocol
+#
+# Exposes the same deterministic inspect -> backup -> edit -> verify -> mirror
+# endpoints as app.inference_server so the workspace host app serves the 5-rule
+# safety protocol (dated backups, .xlsx formula protection, .pdf source check,
+# .dwg/.rvt refusal) without loading a neural model.
+# ---------------------------------------------------------------------------
+
+import dataclasses
+from enum import Enum
+
+try:
+    from fastapi import FastAPI, HTTPException
+    from pydantic import BaseModel
+
+    _HAS_FASTAPI = True
+except ImportError:  # pragma: no cover - fastapi missing in minimal envs
+    _HAS_FASTAPI = False
+
+
+if _HAS_FASTAPI:
+
+    class ProtocolInspectRequest(BaseModel):
+        """Payload for POST /api/protocol/inspect."""
+
+        path: str
+
+    class ProtocolApplyRequest(BaseModel):
+        """Payload for POST /api/protocol/apply."""
+
+        path: str
+        edit_spec: dict[str, Any]
+        backup_dir: str | None = None
+        mirror_dir: str | None = None
+        allow_formula_overwrite: bool = False
+
+    def _protocol_jsonable(obj: Any) -> Any:
+        """Recursively convert dataclasses, Paths, and enums to JSON-safe values."""
+        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+            return {
+                k: _protocol_jsonable(v) for k, v in dataclasses.asdict(obj).items()
+            }
+        if isinstance(obj, Path):
+            return str(obj)
+        if isinstance(obj, Enum):
+            return obj.value
+        if isinstance(obj, dict):
+            return {str(k): _protocol_jsonable(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_protocol_jsonable(v) for v in obj]
+        return obj
+
+    def create_protocol_app() -> FastAPI:
+        """Build a standalone FastAPI app serving the 5-rule protocol endpoints."""
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from app.document_protocol import apply_safe_edit, inspect_document
+
+        protocol_app = FastAPI(title="coPPeR 5-Rule Document Protocol")
+
+        @protocol_app.post("/api/protocol/inspect", response_model=dict[str, Any])
+        async def protocol_inspect(req: ProtocolInspectRequest) -> dict[str, Any]:
+            """Rule 1: inspect a document's full structure before any edit.
+
+            Returns a structured report (editable, doc_type, headings, tables,
+            sheets, formula_count, metadata). Works without a neural model.
+            """
+            p = Path(req.path)
+            if not p.exists():
+                raise HTTPException(
+                    status_code=404, detail=f"file not found: {req.path}"
+                )
+            return _protocol_jsonable(inspect_document(p))
+
+        @protocol_app.post("/api/protocol/apply", response_model=dict[str, Any])
+        async def protocol_apply(req: ProtocolApplyRequest) -> dict[str, Any]:
+            """Rules 1-5: inspect -> dated backup -> structure-preserving edit ->
+            post-save verification -> mirror SHA-256 sync.
+
+            HTTP 200 carries both applied edits and structured protocol refusals
+            (refused_binary / refused_pdf_source_required / refused_formula_overwrite);
+            HTTP 400 is returned when the edit_spec is invalid.
+            """
+            p = Path(req.path)
+            if not p.exists():
+                raise HTTPException(
+                    status_code=404, detail=f"file not found: {req.path}"
+                )
+            result = apply_safe_edit(
+                p,
+                req.edit_spec,
+                backup_dir=req.backup_dir,
+                mirror_dir=req.mirror_dir,
+                allow_formula_overwrite=req.allow_formula_overwrite,
+            )
+            body = _protocol_jsonable(result)
+            if result.status == "error":
+                raise HTTPException(status_code=400, detail=body)
+            return body
+
+        return protocol_app
+
+    # Module-level app for `uvicorn app.workspace_app:app` and TestClient usage.
+    app = create_protocol_app()
+
+
+# ---------------------------------------------------------------------------
 # Global Hotkey (Ctrl+Alt+Space) via Win32 RegisterHotKey
 # ---------------------------------------------------------------------------
 
@@ -370,7 +478,11 @@ def launch_native() -> None:
     bridge = WorkspaceBridge()
     _workspace_app = type("_App", (), {"_bridge": bridge, "evaluate_js": _evaluate_js})  # type: ignore[assignment]
 
-    ui_dir = str(Path(__file__).resolve().parent / "workspace_ui")
+    # Handle PyInstaller frozen mode: files extracted to sys._MEIPASS
+    if hasattr(sys, "_MEIPASS"):
+        ui_dir = str(Path(sys._MEIPASS) / "app" / "workspace_ui")
+    else:
+        ui_dir = str(Path(__file__).resolve().parent / "workspace_ui")
     index_path = os.path.join(ui_dir, "index.html")
 
     if not os.path.exists(index_path):
