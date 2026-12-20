@@ -14,13 +14,16 @@ import type {
   InstalledModel,
   ProtocolInspectResult,
   ProposedEditDiff,
+  SetActiveModelOutcome,
   UploadedDocument,
+  VramGuardReport,
 } from "./types/copper";
-import { invokeCmd } from "./lib/tauriClient";
+import { invokeCmd, onEvent } from "./lib/tauriClient";
 import BaseModelGateModal from "./components/BaseModelGateModal";
 import ModelsDrawer from "./components/ModelsDrawer";
 import DocumentSidebar from "./components/DocumentSidebar";
 import ChatEditWorkspace from "./components/ChatEditWorkspace";
+import CopperLogo from "./components/CopperLogo";
 
 let idCounter = 0;
 function nextId(prefix: string): string {
@@ -56,6 +59,8 @@ export default function App() {
   const [probing, setProbing] = useState(false);
   const [startingBackend, setStartingBackend] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [vramReport, setVramReport] = useState<VramGuardReport | null>(null);
+  const [reclaiming, setReclaiming] = useState(false);
 
   const activeModel = models.find((m) => m.is_active) ?? null;
   const baseInstalled = baseStatus?.installed === true;
@@ -99,12 +104,39 @@ export default function App() {
     return status;
   }, []);
 
+  /* Live VRAM status: the Rust guard emits `copper://vram-updated` whenever
+     it verifies/reclaims VRAM for coPPeR (model switch, chat, manual). */
+  useEffect(() => {
+    const unlistenPromise = onEvent<VramGuardReport>(
+      "copper://vram-updated",
+      (payload) => {
+        setVramReport(payload);
+        if (!payload.sufficient) {
+          setNotice(`coPPeR VRAM guard: ${payload.message}`);
+        }
+      },
+    );
+    return () => {
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, []);
+
   useEffect(() => {
     void (async () => {
       await refreshBaseStatus();
       await refreshModels();
       await refreshDocuments();
       await refreshBackend();
+      // Seed the header VRAM pill with the initial guard reading.
+      try {
+        const report = await invokeCmd<VramGuardReport>(
+          "check_and_reclaim_vram_for_copper",
+          {},
+        );
+        setVramReport(report);
+      } catch {
+        /* VRAM telemetry unavailable in this environment */
+      }
     })().catch(() => setNotice("Failed to initialize desktop state."));
   }, [refreshBaseStatus, refreshModels, refreshDocuments, refreshBackend]);
 
@@ -129,8 +161,31 @@ export default function App() {
   /* ---------------- models ---------------- */
 
   const setActive = async (id: string) => {
-    await invokeCmd("set_active_model", { modelId: id });
+    try {
+      const outcome = await invokeCmd<SetActiveModelOutcome>("set_active_model", {
+        modelId: id,
+      });
+      if (outcome.vram_report) setVramReport(outcome.vram_report);
+    } catch (err) {
+      setNotice(String(err));
+    }
     await refreshModels();
+  };
+
+  const reclaimVram = async () => {
+    setReclaiming(true);
+    try {
+      const report = await invokeCmd<VramGuardReport>(
+        "check_and_reclaim_vram_for_copper",
+        {},
+      );
+      setVramReport(report);
+      setNotice(report.message);
+    } catch (err) {
+      setNotice(`VRAM check failed: ${String(err)}`);
+    } finally {
+      setReclaiming(false);
+    }
   };
 
   const deleteModel = async (id: string) => {
@@ -245,6 +300,7 @@ export default function App() {
         message: text,
         docIds: selectedDocIds,
       });
+      if (turn.vram_report) setVramReport(turn.vram_report);
       pushMessage({
         id: nextId("msg"),
         role: "bot",
@@ -330,6 +386,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col">
       <header className="flex items-center gap-3 border-b border-neutral-800 bg-neutral-900/80 px-4 py-2.5">
+        <CopperLogo size={28} />
         <h1 className="text-base font-black tracking-tight">
           co<span className="text-copper-400">PP</span>eR{" "}
           <span className="text-xs font-normal text-neutral-500">Desktop</span>
@@ -350,6 +407,30 @@ export default function App() {
         </button>
 
         <div className="ml-auto flex items-center gap-2">
+          {vramReport && (
+            <span
+              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                vramReport.sufficient
+                  ? "bg-emerald-900/40 text-emerald-300"
+                  : "bg-red-900/40 text-red-300"
+              }`}
+              title={vramReport.message}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${vramReport.sufficient ? "bg-emerald-400" : "bg-red-400"}`}
+              />
+              Free VRAM {vramReport.final_free_mb} MiB / {vramReport.total_mb} MiB
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={reclaiming}
+            onClick={() => void reclaimVram()}
+            className="rounded-full border border-neutral-700 px-3 py-1 text-[11px] font-semibold text-neutral-300 transition hover:border-copper-500 hover:text-copper-300 disabled:opacity-50"
+            title="Verify VRAM for coPPeR and unload previous LM Studio / Ollama models when insufficient"
+          >
+            {reclaiming ? "Reclaiming…" : "Reclaim VRAM"}
+          </button>
           {backend && (
             <span
               className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
@@ -424,6 +505,7 @@ export default function App() {
           activeModelName={activeModel?.name ?? "coPPeR base"}
           busy={chatBusy}
           selectedDocCount={selectedDocIds.length}
+          vramReport={vramReport}
           onSend={(text) => void sendChat(text)}
           onApplyEdit={(edit) => void applyEdit(edit)}
           onRejectEdit={rejectEdit}
@@ -434,6 +516,7 @@ export default function App() {
         open={showModels}
         models={models}
         probing={probing}
+        vramReport={vramReport}
         onClose={() => setShowModels(false)}
         onSetActive={(id) => void setActive(id)}
         onDelete={(id) => void deleteModel(id)}

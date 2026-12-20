@@ -3,11 +3,14 @@
  * auto-discovered / user-installed local models with an active-model switcher.
  */
 import { useState } from "react";
-import type { InstalledModel } from "../types/copper";
+import type { InstalledModel, VramGuardReport } from "../types/copper";
+import CopperLogo from "./CopperLogo";
 
 interface Props {
   open: boolean;
   models: InstalledModel[];
+  /** VRAM guard report from selecting coPPeR (null otherwise). */
+  vramReport: VramGuardReport | null;
   onClose: () => void;
   onSetActive: (id: string) => void;
   onDelete: (id: string) => void;
@@ -45,9 +48,41 @@ function formatSize(bytes: number | null): string {
   return `${(bytes / 1024).toFixed(0)} KB`;
 }
 
+function VramBanner({ report }: { report: VramGuardReport }) {
+  const showBanner = report.unloaded_actions.length > 0 || !report.sufficient;
+  if (!showBanner) return null;
+  return (
+    <div
+      className={`rounded-lg border p-2.5 text-[11px] ${
+        report.sufficient
+          ? "border-emerald-700 bg-emerald-900/20 text-emerald-200"
+          : "border-red-700 bg-red-900/20 text-red-200"
+      }`}
+      role="status"
+    >
+      <p className="font-bold">
+        {report.sufficient
+          ? "⚡ VRAM reclaimed for coPPeR"
+          : "⚠ Insufficient VRAM — coPPeR inference refused"}
+      </p>
+      <p className="mt-0.5">{report.message}</p>
+      {report.unloaded_actions.length > 0 && (
+        <ul className="mt-1 list-inside list-disc space-y-0.5">
+          {report.unloaded_actions.map((a, i) => (
+            <li key={i} className="font-mono text-[10px]">
+              {a}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function ModelsDrawer({
   open,
   models,
+  vramReport,
   onClose,
   onSetActive,
   onDelete,
@@ -95,6 +130,7 @@ export default function ModelsDrawer({
         </header>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          {vramReport && <VramBanner report={vramReport} />}
           {sorted.map((model) => (
             <article
               key={model.id}
@@ -106,6 +142,7 @@ export default function ModelsDrawer({
             >
               <div className="mb-1 flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
+                  {model.is_compulsory_base && <CopperLogo size={22} />}
                   <SourceBadge model={model} />
                   <h3 className="truncate text-sm font-semibold">{model.name}</h3>
                 </div>

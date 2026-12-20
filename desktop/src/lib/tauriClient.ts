@@ -13,7 +13,9 @@ import type {
   InstalledModel,
   ProtocolInspectResult,
   RetrievedSnippet,
+  SetActiveModelOutcome,
   UploadedDocument,
+  VramGuardReport,
 } from "../types/copper";
 
 declare global {
@@ -117,6 +119,7 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
         snippets: [],
         proposed_edit: null,
         model_used: "preview",
+        vram_report: null,
       } satisfies ChatTurn);
     case "confirm_apply_edit":
       return answer({
@@ -127,9 +130,22 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
         message: "Browser preview: edits require the Rust backend.",
         applied_via: "rust_fallback",
       } satisfies ApplyOutcome);
+    case "check_and_reclaim_vram_for_copper":
+      return answer({
+        initial_free_mb: 0,
+        final_free_mb: 0,
+        total_mb: 0,
+        required_mb: 3200,
+        unloaded_actions: [],
+        reclaimed_mb: 0,
+        sufficient: true,
+        message:
+          "Browser preview: no NVIDIA GPU telemetry; coPPeR would run CPU-only.",
+      } satisfies VramGuardReport);
+    case "set_active_model":
+      return answer({ vram_report: null } satisfies SetActiveModelOutcome);
     case "install_copper_base":
     case "start_local_backend":
-    case "set_active_model":
     case "delete_model":
     case "upload_document":
     case "delete_document":

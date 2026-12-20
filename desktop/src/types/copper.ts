@@ -124,4 +124,35 @@ export interface ChatTurn {
   snippets: RetrievedSnippet[];
   proposed_edit: ProposedEditDiff | null;
   model_used: string;
+  /** VRAM guard report when the active model is coPPeR (null otherwise). */
+  vram_report: VramGuardReport | null;
+}
+
+/* ------------------------------------------------------------------ */
+/* VRAM guard (automatic verification + model unload for coPPeR)       */
+/* ------------------------------------------------------------------ */
+
+export interface VramSnapshot {
+  total_mb: number;
+  used_mb: number;
+  free_mb: number;
+}
+
+export interface VramGuardReport {
+  initial_free_mb: number;
+  final_free_mb: number;
+  total_mb: number;
+  required_mb: number;
+  /** Human-readable record of every unload action taken (or skipped). */
+  unloaded_actions: string[];
+  /** `final_free_mb - initial_free_mb` (signed). */
+  reclaimed_mb: number;
+  /** True when free VRAM covers `required_mb` (or no GPU was detected). */
+  sufficient: boolean;
+  message: string;
+}
+
+/** Payload of `set_active_model`: carries the VRAM report for coPPeR. */
+export interface SetActiveModelOutcome {
+  vram_report: VramGuardReport | null;
 }

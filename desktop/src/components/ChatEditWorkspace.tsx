@@ -4,13 +4,20 @@
  * Scan -> Confirm -> Apply diff cards and dated backup banners.
  */
 import { useEffect, useRef, useState } from "react";
-import type { ChatMessage, ProposedEditDiff } from "../types/copper";
+import type {
+  ChatMessage,
+  ProposedEditDiff,
+  VramGuardReport,
+} from "../types/copper";
+import CopperLogo from "./CopperLogo";
 
 interface Props {
   messages: ChatMessage[];
   activeModelName: string;
   busy: boolean;
   selectedDocCount: number;
+  /** VRAM guard report from the latest coPPeR chat turn (null otherwise). */
+  vramReport: VramGuardReport | null;
   onSend: (text: string) => void;
   onApplyEdit: (edit: ProposedEditDiff) => void;
   onRejectEdit: (edit: ProposedEditDiff) => void;
@@ -93,11 +100,43 @@ function EditDiffCard({
   );
 }
 
+function VramBanner({ report }: { report: VramGuardReport }) {
+  const reclaimed = report.unloaded_actions.length > 0 || !report.sufficient;
+  if (!reclaimed) return null;
+  return (
+    <div
+      className={`rounded-lg border p-2.5 text-[11px] ${
+        report.sufficient
+          ? "border-emerald-700 bg-emerald-900/20 text-emerald-200"
+          : "border-red-700 bg-red-900/20 text-red-200"
+      }`}
+      role="status"
+    >
+      <p className="font-bold">
+        {report.sufficient
+          ? "⚡ VRAM reclaimed for coPPeR"
+          : "⚠ Insufficient VRAM — coPPeR inference refused"}
+      </p>
+      <p className="mt-0.5">{report.message}</p>
+      {report.unloaded_actions.length > 0 && (
+        <ul className="mt-1 list-inside list-disc space-y-0.5">
+          {report.unloaded_actions.map((a, i) => (
+            <li key={i} className="font-mono text-[10px]">
+              {a}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function ChatEditWorkspace({
   messages,
   activeModelName,
   busy,
   selectedDocCount,
+  vramReport,
   onSend,
   onApplyEdit,
   onRejectEdit,
@@ -119,6 +158,7 @@ export default function ChatEditWorkspace({
   return (
     <section className="flex h-full min-w-0 flex-1 flex-col" aria-label="Chat-to-edit workspace">
       <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {vramReport && <VramBanner report={vramReport} />}
         {messages.length === 0 && (
           <div className="mx-auto mt-10 max-w-lg rounded-xl border border-neutral-800 bg-neutral-900/60 p-5 text-center">
             <h2 className="mb-1 text-lg font-bold">
@@ -135,8 +175,11 @@ export default function ChatEditWorkspace({
         {messages.map((msg) => (
           <div
             key={msg.id}
-            className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+            className={`flex items-start gap-2 ${
+              msg.role === "user" ? "justify-end" : "justify-start"
+            }`}
           >
+            {msg.role === "bot" && <CopperLogo size={26} className="mt-1" alt="coPPeR assistant" />}
             <div
               className={`max-w-[85%] space-y-2 rounded-xl p-3 text-sm ${
                 msg.role === "user"
@@ -177,7 +220,8 @@ export default function ChatEditWorkspace({
         ))}
 
         {busy && (
-          <div className="flex justify-start">
+          <div className="flex items-start justify-start gap-2">
+            <CopperLogo size={26} className="mt-1" alt="coPPeR assistant" />
             <div className="rounded-xl border border-neutral-800 bg-neutral-900 p-3 text-sm text-neutral-400">
               {activeModelName} is thinking…
             </div>

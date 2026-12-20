@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import type { BaseModelStatus, DownloadProgress } from "../types/copper";
 import { onEvent } from "../lib/tauriClient";
+import CopperLogo from "./CopperLogo";
 
 interface Props {
   status: BaseModelStatus | null;
@@ -44,6 +45,7 @@ export default function BaseModelGateModal({
     >
       <div className="w-full max-w-xl rounded-2xl border border-copper-700 bg-neutral-900 p-8 shadow-2xl">
         <div className="mb-2 flex items-center gap-3">
+          <CopperLogo size={44} />
           <span className="rounded bg-copper-600 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-white">
             Compulsory Base Model
           </span>

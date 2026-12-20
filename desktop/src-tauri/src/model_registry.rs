@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{Emitter, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::AppState;
 
@@ -277,6 +277,24 @@ pub fn get_active_model_id(conn: &Connection) -> Option<String> {
         |row| row.get::<_, String>(0),
     )
     .ok()
+}
+
+/// Returns `true` when the currently active model is the coPPeR base model:
+/// the compulsory base (`is_compulsory_base = 1`) or any `copper*` model id
+/// (e.g. `copper-1b-base`, `CopperServer::…`, `copper_pytorch::…`).
+/// With no active row the compulsory coPPeR base is the default model.
+pub fn active_model_is_copper(conn: &Connection) -> bool {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT is_compulsory_base, id FROM installed_models WHERE is_active = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    match row {
+        None => true,
+        Some((compulsory, id)) => compulsory == 1 || id.to_lowercase().starts_with("copper"),
+    }
 }
 
 /// Deletes a model row. The compulsory coPPeR base model
@@ -854,10 +872,36 @@ pub async fn list_available_models(
     Ok(installed)
 }
 
+/// Payload returned by `set_active_model`: carries the VRAM guard report
+/// whenever the newly selected model is coPPeR (compulsory base or a
+/// `copper*` provider model).
+#[derive(Debug, Clone, Serialize)]
+pub struct SetActiveModelOutcome {
+    pub vram_report: Option<crate::vram_guard::VramGuardReport>,
+}
+
 #[tauri::command]
-pub fn set_active_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    set_active_model_row(&conn, &model_id).map_err(|e| e.to_string())
+pub fn set_active_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<SetActiveModelOutcome, String> {
+    let copper_selected = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        set_active_model_row(&conn, &model_id).map_err(|e| e.to_string())?;
+        active_model_is_copper(&conn)
+    };
+    // Automatic VRAM verification + previous-model unload when coPPeR is
+    // the newly active model (default 3200 MiB for the coPPeR-2B runtime).
+    let vram_report = if copper_selected {
+        let report =
+            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB);
+        let _ = app.emit("copper://vram-updated", &report);
+        Some(report)
+    } else {
+        None
+    };
+    Ok(SetActiveModelOutcome { vram_report })
 }
 
 #[tauri::command]

@@ -78,6 +78,9 @@ pub struct ChatTurn {
     pub snippets: Vec<RetrievedSnippet>,
     pub proposed_edit: Option<ProposedEditDiff>,
     pub model_used: String,
+    /// VRAM guard report when the active model is coPPeR (None otherwise);
+    /// carries the automatic model-unload record for the chat banner.
+    pub vram_report: Option<crate::vram_guard::VramGuardReport>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -726,7 +729,7 @@ pub async fn backend_chat(
 /* ------------------------------------------------------------------ */
 
 use base64::Engine as _;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::AppState;
 
@@ -855,16 +858,18 @@ pub async fn inspect_document(
 
 #[tauri::command]
 pub async fn chat_and_prepare_edit(
+    app: AppHandle,
     state: State<'_, AppState>,
     message: String,
     doc_ids: Vec<String>,
 ) -> Result<ChatTurn, String> {
-    let (model_name, snippets, all_docs) = {
+    let (model_name, snippets, all_docs, copper_active) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         (
             active_model_name(&conn),
             search_chunks(&conn, &message, 6),
             list_documents_rows(&conn),
+            crate::model_registry::active_model_is_copper(&conn),
         )
     };
 
@@ -914,6 +919,31 @@ pub async fn chat_and_prepare_edit(
         }
     }
 
+    // Automatic VRAM guard: whenever coPPeR is the active model, verify
+    // free VRAM before invoking inference and automatically unload previous
+    // LM Studio / Ollama models when it is insufficient.
+    let vram_report = if copper_active {
+        let report =
+            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB);
+        let _ = app.emit("copper://vram-updated", &report);
+        if !report.sufficient {
+            // Refuse to launch coPPeR inference while VRAM remains insufficient.
+            return Ok(ChatTurn {
+                answer: format!(
+                    "coPPeR inference refused — insufficient VRAM. {}. Your documents and the deterministic 5-rule edit protocol remain available; free GPU memory (e.g. run `lms unload --all`) and retry.",
+                    report.message
+                ),
+                snippets,
+                proposed_edit,
+                model_used: model_name,
+                vram_report: Some(report),
+            });
+        }
+        Some(report)
+    } else {
+        None
+    };
+
     // Answer generation: prefer the live backend model, else extractive RAG.
     let client = short_http_client();
     let answer;
@@ -947,6 +977,7 @@ pub async fn chat_and_prepare_edit(
         snippets,
         proposed_edit,
         model_used,
+        vram_report,
     })
 }
 

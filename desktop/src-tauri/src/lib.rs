@@ -4,13 +4,14 @@
 
 pub mod model_registry;
 pub mod rag_protocol;
+pub mod vram_guard;
 pub mod webview2_hooks;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 /// Shared application state: SQLite connection plus well-known directories.
 pub struct AppState {
@@ -178,6 +179,24 @@ fn start_local_backend(state: tauri::State<'_, AppState>) -> Result<String, Stri
 }
 
 /* ------------------------------------------------------------------ */
+/* VRAM guard command                                                  */
+/* ------------------------------------------------------------------ */
+
+/// Manually triggers the automatic VRAM verification + model-unload flow
+/// (`lms unload --all` + Ollama `keep_alive: 0` eviction when free VRAM is
+/// below `required_mb`) and emits `copper://vram-updated` for the UI banner.
+#[tauri::command]
+fn check_and_reclaim_vram_for_copper(
+    app: AppHandle,
+    required_mb: Option<u64>,
+) -> Result<vram_guard::VramGuardReport, String> {
+    let required = required_mb.unwrap_or(vram_guard::DEFAULT_REQUIRED_MB);
+    let report = vram_guard::ensure_vram_for_copper(required);
+    let _ = app.emit("copper://vram-updated", &report);
+    Ok(report)
+}
+
+/* ------------------------------------------------------------------ */
 /* Overlay / z-order coordination command                              */
 /* ------------------------------------------------------------------ */
 
@@ -213,6 +232,8 @@ pub fn run() {
             // backend status + launcher
             get_backend_status,
             start_local_backend,
+            // VRAM guard
+            check_and_reclaim_vram_for_copper,
             // overlay coordination
             set_overlay_hidden,
             // RAG documents + chat-to-edit protocol
