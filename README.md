@@ -342,7 +342,7 @@ docker compose -f docker/docker-compose.yml up --build
 
 **Overlay workflow**: highlight text in any document editor → press `Ctrl+Alt+Space` → type an edit instruction → **Generate Fix** (surgical span replacement proposal) → **Apply In-Place** (clipboard automation).
 
-### Workspace Features (Phases 8–12)
+### Workspace Features (Phase 8–12)
 
 - **SFT refinement & data recovery** — `<|unk|>` token suppression during decoding (`ban_token_ids`), SFT skill augmentation (`scripts/augment_missing_skills.py`), 7-skill SFT packing, checkpoint resume.
 - **Native split-canvas workspace** — `app/workspace_app.py` hosts a native WebView2 window (no browser tab, no Node.js): assistant rail + document/diff canvas, dashed-square selection capture from any active window, numbered point-back citations, SSE token streaming on `/v1/chat/completions` and `/edit/stream`, global `Ctrl+Alt+Space` hotkey.
