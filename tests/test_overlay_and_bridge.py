@@ -432,6 +432,13 @@ class TestChatCompletionsEndpoint:
             {
                 "generate": staticmethod(lambda *a, **kw: torch.tensor([[1, 2, 3, 4]])),
                 "parameters": lambda self: iter([_mock_param]),
+                # The penalized KV-cache decoding loop calls the model
+                # directly; uniform logits make the first argmax land on a
+                # stop token so the stream finishes without emitting tokens.
+                "__call__": lambda self, input_ids, use_cache=True, past_key_values=None: {
+                    "logits": torch.zeros(1, input_ids.shape[1], 8),
+                    "past_key_values": past_key_values,
+                },
             },
         )()
 
@@ -455,3 +462,209 @@ class TestChatCompletionsEndpoint:
         # StreamingResponse should be returned with correct content-type
         assert resp.status_code == 200
         assert resp.headers.get("content-type") == "text/event-stream; charset=utf-8"
+
+
+class TestChatMLPromptFormatting:
+    """Verify the shared ChatML wrapping / response-cleaning helpers."""
+
+    def test_format_chatml_prompt_wraps_plain_prompt(self):
+        """A plain string prompt is wrapped with user + assistant headers."""
+        from app.inference_server import format_chatml_prompt
+
+        result = format_chatml_prompt("replace former with farmer")
+        assert "\u010a<|user|>\n" in result
+        assert "replace former with farmer" in result
+        assert result.endswith("\u010a<|assistant|>\n")
+
+    def test_format_chatml_prompt_idempotent_for_existing_chatml(self):
+        """Prompts that already contain ChatML markers are returned unchanged."""
+        from app.inference_server import format_chatml_prompt
+
+        chatml = "\u010a<|user|>\nhi\u010a<|assistant|>\n"
+        assert format_chatml_prompt(chatml) == chatml
+
+    def test_format_chatml_prompt_messages_list_with_system(self):
+        """Message lists render system/user turns and append the assistant header."""
+        from app.inference_server import format_chatml_prompt
+
+        result = format_chatml_prompt(
+            [
+                {"role": "system", "content": "You are coPPeR."},
+                {"role": "user", "content": "list bugs"},
+            ]
+        )
+        assert "\u010a<|system|>\nYou are coPPeR." in result
+        assert "\u010a<|user|>\nlist bugs" in result
+        assert result.endswith("\u010a<|assistant|>\n")
+
+    def test_format_chatml_prompt_no_header_after_assistant_turn(self):
+        """A conversation ending with an assistant turn gets no extra header."""
+        from app.inference_server import format_chatml_prompt
+
+        result = format_chatml_prompt(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "OK proceed"},
+            ]
+        )
+        assert result.endswith("OK proceed")
+        assert "<|assistant|>\nOK proceed" in result
+        assert not result.endswith("\u010a<|assistant|>\n")
+
+    def test_strip_chatml_response_truncates_and_strips(self):
+        """End-of-turn artifacts truncate output; trailing markers are stripped."""
+        from app.inference_server import strip_chatml_response
+
+        assert strip_chatml_response("clean answer\n\u010a\u010a") == "clean answer"
+        assert strip_chatml_response("answer <|unk|> junk") == "answer"
+        assert strip_chatml_response("answer\u010a") == "answer"
+        assert strip_chatml_response("plain text") == "plain text"
+
+
+class _StaticLogitsModel:
+    """Mock causal LM returning fixed logits for decoding-loop tests."""
+
+    def __init__(self, base_logits):
+        self._base = base_logits
+        self.calls = 0
+
+    def __call__(self, input_ids, use_cache=True, past_key_values=None):
+        self.calls += 1
+        logits = self._base.clone().unsqueeze(0).unsqueeze(0).float()
+        return {"logits": logits, "past_key_values": past_key_values}
+
+
+class TestStopTokensAndRepetitionPenalty:
+    """Verify the penalized decoding loop honours stop tokens, bans, penalties."""
+
+    def test_decode_penalized_stops_on_stop_token(self):
+        """Decoding halts immediately when the argmax token is a stop token."""
+        import torch
+
+        from app.inference_server import _decode_tokens_penalized
+
+        base = torch.full((32,), -1.0)
+        base[1] = 25.0  # <|unk|> would always win
+        model = _StaticLogitsModel(base)
+        prompt = torch.tensor([[10, 11]], dtype=torch.long)
+        out = list(
+            _decode_tokens_penalized(
+                model,
+                prompt,
+                max_new_tokens=8,
+                repetition_penalty=1.0,
+                stop_token_ids=[1, 3, 5],
+            )
+        )
+        assert out == []
+        assert model.calls == 1  # stopped after the very first forward pass
+
+    def test_decode_penalized_bans_token(self):
+        """Banned token ids are suppressed via -inf logits."""
+        import torch
+
+        from app.inference_server import _decode_tokens_penalized
+
+        base = torch.full((32,), -1.0)
+        base[5] = 25.0
+        base[6] = 20.0
+        model = _StaticLogitsModel(base)
+        prompt = torch.tensor([[10, 11]], dtype=torch.long)
+        out = list(
+            _decode_tokens_penalized(
+                model,
+                prompt,
+                max_new_tokens=1,
+                repetition_penalty=1.0,
+                stop_token_ids=[1, 3],
+                ban_token_ids=[5],
+            )
+        )
+        assert out == [6]
+
+    def test_decode_penalized_repetition_penalty_breaks_loop(self):
+        """Without penalty the loop token repeats; with 1.15 it switches."""
+        import torch
+
+        from app.inference_server import _decode_tokens_penalized
+
+        base = torch.full((32,), -1.0)
+        base[20] = 20.0  # degenerate loop token, present in the prompt
+        base[19] = 19.0  # alternate token, not in context
+        prompt = torch.tensor([[10, 20]], dtype=torch.long)
+
+        no_penalty = list(
+            _decode_tokens_penalized(
+                _StaticLogitsModel(base),
+                prompt,
+                max_new_tokens=3,
+                repetition_penalty=1.0,
+            )
+        )
+        penalized = list(
+            _decode_tokens_penalized(
+                _StaticLogitsModel(base),
+                prompt,
+                max_new_tokens=2,
+                repetition_penalty=1.15,
+            )
+        )
+        assert no_penalty == [20, 20, 20]  # pure degenerate loop
+        assert penalized[0] == 19  # penalty dethrones the loop token
+        assert penalized != [20, 20]
+
+    def test_run_pytorch_inference_end_to_end_clean_output(self, monkeypatch):
+        """Tiny real model + real tokenizer yield marker-free, non-looping text."""
+        import torch
+
+        import app.inference_server as srv_module
+        from src.model import CopperConfig, CopperForCausalLM
+        from src.tokenizer_wrapper import load_tokenizer
+
+        tok_path = (
+            Path(__file__).resolve().parent.parent
+            / "data"
+            / "tokenizer"
+            / "copper_tokenizer.json"
+        )
+        if not tok_path.exists():
+            pytest.skip("copper_tokenizer.json not available")
+
+        tokenizer = load_tokenizer(str(tok_path))
+        cfg = CopperConfig(
+            vocab_size=32768,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=512,
+        )
+        torch.manual_seed(0)
+        model = CopperForCausalLM(cfg)
+        model.eval()
+
+        monkeypatch.setattr(srv_module, "_tokenizer", tokenizer)
+        monkeypatch.setattr(srv_module, "_model", model)
+
+        # Penalized path (default 1.15): clean string, no control artifacts.
+        out = srv_module._run_pytorch_inference(
+            [{"role": "user", "content": "hello"}],
+            max_new_tokens=8,
+            repetition_penalty=1.15,
+        )
+        assert isinstance(out, str)
+        assert "<|unk|>" not in out
+        assert "\u010a\u010a" not in out
+        assert "\u010c\u010c" not in out
+        assert not out.endswith("\n")
+
+        # Fast path (penalty 1.0, greedy): also returns a clean string.
+        out2 = srv_module._run_pytorch_inference(
+            "plain instruction prompt",
+            max_new_tokens=4,
+            repetition_penalty=1.0,
+        )
+        assert isinstance(out2, str)
+        assert "<|unk|>" not in out2
+        assert not out2.endswith("\n")

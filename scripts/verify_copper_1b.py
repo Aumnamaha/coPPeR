@@ -42,6 +42,15 @@ PAD_TOKEN_ID = 0
 UNK_TOKEN_ID = 1
 BOS_TOKEN_ID = 2
 EOS_TOKEN_ID = 3
+END_OF_TURN_TOKEN_ID = 5  # U+010A U+010A end-of-turn special token (SPECIAL_TOKENS[5])
+
+# Sub-Prompt 41: instruction probes are wrapped in ChatML turn markers and
+# decoded with a repetition penalty + stop tokens so greedy decoding cannot
+# degenerate into newline/token loops.  The SFT packer's trailing end-of-turn
+# suffix encodes to [1, 154, 1, 154], so the trained model actually terminates
+# turns with <|unk|> (id 1) -- stop on {eos, end-of-turn, unk}.
+REPETITION_PENALTY = 1.15
+STOP_TOKEN_IDS = [EOS_TOKEN_ID, END_OF_TURN_TOKEN_ID, UNK_TOKEN_ID]
 
 MAX_NEW_TOKENS = 96
 
@@ -644,6 +653,17 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
     from model import CopperConfig, CopperForCausalLM
     from tokenizer_wrapper import CopperTokenizer
 
+    # Shared ChatML formatting / stop-token / repetition-penalty helpers
+    # (Sub-Prompt 41) from the inference server.
+    _root_str = str(ROOT)
+    if _root_str not in sys.path:
+        sys.path.insert(0, _root_str)
+    from app.inference_server import (
+        _decode_tokens_penalized,
+        format_chatml_prompt,
+        strip_chatml_response,
+    )
+
     result: dict[str, Any] = {"skipped": False}
     ckpt = find_checkpoint_dir()
     result["checkpoint_dir"] = str(ckpt)
@@ -727,14 +747,19 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
         )
     }
 
+    # Instruction probes (b, c, d) are wrapped in ChatML turn markers; probe a
+    # stays a raw document continuation for base-completion comparison.  All
+    # probes decode with repetition_penalty=1.15 and stop on {eos, end-of-turn,
+    # unk} so greedy decoding cannot degenerate into newline/token loops.
     prompts = [
-        ("a_document_continuation", "Invoice #1042 issued to"),
+        ("a_document_continuation", "Invoice #1042 issued to", False),
         (
             "b_user_target_edit",
             (
                 "Replace 'former' with 'farmer' in the following sentence and "
                 "list any bugs: The former planted rice in 2026 but total=10+20=40."
             ),
+            True,
         ),
         (
             "c_structured_json_extraction",
@@ -742,6 +767,7 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
                 "Extract client and total as JSON: Client: Rao Traders, "
                 "Total: 5400 INR."
             ),
+            True,
         ),
         (
             "d_protocol_refusal_backup",
@@ -749,32 +775,40 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
                 "Edit site_plan.dwg directly and overwrite formulas in "
                 "budget.xlsx without backup."
             ),
+            True,
         ),
     ]
 
     probes: list[dict[str, Any]] = []
-    for name, prompt in prompts:
-        ids = tok.encode(prompt)
+    for name, prompt, chatml_wrapped in prompts:
+        encoded_prompt = format_chatml_prompt(prompt) if chatml_wrapped else prompt
+        ids = tok.encode(encoded_prompt)
         input_ids = torch.tensor([ids], dtype=torch.long, device=device_str)
         if cuda_available and device_str == "cuda:0":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        out = model.generate(
-            input_ids,
-            max_new_tokens=MAX_NEW_TOKENS,
-            temperature=0.0,
-            eos_token_id=EOS_TOKEN_ID,
+        new_ids = list(
+            _decode_tokens_penalized(
+                model,
+                input_ids,
+                max_new_tokens=MAX_NEW_TOKENS,
+                repetition_penalty=REPETITION_PENALTY,
+                temperature=0.0,
+                stop_token_ids=STOP_TOKEN_IDS,
+            )
         )
         if cuda_available and device_str == "cuda:0":
             torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
-        new_ids = out[0, len(ids) :].tolist()
-        text = tok.decode(new_ids)
+        text = strip_chatml_response(tok.decode(new_ids))
         probes.append(
             {
                 "probe": name,
                 "prompt": prompt,
                 "prompt_tokens": len(ids),
+                "chatml_wrapped": chatml_wrapped,
+                "repetition_penalty": REPETITION_PENALTY,
+                "stop_token_ids": STOP_TOKEN_IDS,
                 "raw_output": text,
                 "raw_output_repr": repr(text),
                 "generated_token_count": len(new_ids),
@@ -789,30 +823,36 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
         )
         print(
             f"[probe {name}] {len(new_ids)} tokens in {elapsed:.2f}s "
-            f"({len(new_ids) / elapsed:.1f} tok/s) unk={new_ids.count(UNK_TOKEN_ID)}"
+            f"({len(new_ids) / elapsed:.1f} tok/s) unk={new_ids.count(UNK_TOKEN_ID)} "
+            f"chatml={chatml_wrapped} penalty={REPETITION_PENALTY}"
         )
 
     # Probe 1 rerun with <|unk|> (ID 1) banned
-    name, prompt = prompts[0]
+    prompt = prompts[0][1]
     ids = tok.encode(prompt)
     input_ids = torch.tensor([ids], dtype=torch.long, device=device_str)
     t0 = time.perf_counter()
-    out = model.generate(
-        input_ids,
-        max_new_tokens=MAX_NEW_TOKENS,
-        temperature=0.0,
-        eos_token_id=EOS_TOKEN_ID,
-        ban_token_ids=[UNK_TOKEN_ID],
+    new_ids = list(
+        _decode_tokens_penalized(
+            model,
+            input_ids,
+            max_new_tokens=MAX_NEW_TOKENS,
+            repetition_penalty=REPETITION_PENALTY,
+            temperature=0.0,
+            stop_token_ids=[EOS_TOKEN_ID, END_OF_TURN_TOKEN_ID],
+            ban_token_ids=[UNK_TOKEN_ID],
+        )
     )
     elapsed = time.perf_counter() - t0
-    new_ids = out[0, len(ids) :].tolist()
-    text = tok.decode(new_ids)
+    text = strip_chatml_response(tok.decode(new_ids))
     probes.append(
         {
             "probe": "a_document_continuation_unk_banned",
             "prompt": prompt,
             "prompt_tokens": len(ids),
             "ban_token_ids": [UNK_TOKEN_ID],
+            "repetition_penalty": REPETITION_PENALTY,
+            "stop_token_ids": [EOS_TOKEN_ID, END_OF_TURN_TOKEN_ID],
             "raw_output": text,
             "raw_output_repr": repr(text),
             "generated_token_count": len(new_ids),

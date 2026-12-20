@@ -35,6 +35,209 @@ from data_schemas import EDITOR_TOOLS_SPEC, validate_teacher_output
 from tokenizer_wrapper import CopperTokenizer
 
 # ---------------------------------------------------------------------------
+# ChatML turn formatting, stop tokens & repetition-penalized decoding
+#
+# coPPeR tokenizer conventions (src/tokenizer_wrapper.py, read-only):
+#   id 3 = <|eos|>, id 4 = U+010A (turn-start / newline), id 5 = U+010A U+010A
+#   (end-of-turn special token).  The SFT packer appends the literal suffix
+#   U+010C U+010C to every conversation, which the ByteLevel tokenizer encodes
+#   as the degenerate sequence [1, 154, 1, 154] -- so the trained model
+#   actually terminates turns with <|unk|> (id 1).  Decoding therefore stops
+#   on {eos, end-of-turn, unk} and trailing marker artifacts are stripped
+#   from the returned text.
+# ---------------------------------------------------------------------------
+
+EOS_TOKEN_ID = 3
+END_OF_TURN_TOKEN_ID = 5
+UNK_TOKEN_ID = 1
+DEFAULT_STOP_TOKEN_IDS: list[int] = [EOS_TOKEN_ID, END_OF_TURN_TOKEN_ID, UNK_TOKEN_ID]
+DEFAULT_REPETITION_PENALTY = 1.15
+
+CHATML_TURN_START = "\u010a"  # turn-start marker (token id 4)
+CHATML_END_OF_TURN = "\u010a\u010a"  # end-of-turn special token (id 5)
+CHATML_ASSISTANT_HEADER = "\u010a<|assistant|>\n"
+
+# End-of-turn / control artifacts stripped from decoded model output.
+_CHATML_STRIP_MARKERS = (
+    CHATML_END_OF_TURN,  # U+010A U+010A
+    "\u010c\u010c",  # literal format_chatml end-of-turn suffix
+    "<|end_of_turn|>",
+    "<|eos|>",
+    "<|unk|>",
+)
+
+
+def format_chatml_prompt(
+    prompt_or_messages: str | list[dict],
+    system_prompt: str | None = None,
+) -> str:
+    r"""Wrap a plain prompt or OpenAI-style message list in coPPeR ChatML.
+
+    Idempotent: a string that already contains ChatML markers (``<|``) is
+    returned unchanged.  Otherwise each message is rendered with the
+    training-time convention ``'\u010a<|{role}|>\n{content}'`` and, unless the
+    conversation already ends with an assistant turn, the assistant header
+    ``'\u010a<|assistant|>\n'`` is appended so the model continues the
+    response instead of starting a new user turn.
+    """
+    if isinstance(prompt_or_messages, str):
+        if "<|" in prompt_or_messages:
+            return prompt_or_messages  # already ChatML -- idempotent
+        messages: list[dict] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt_or_messages})
+    else:
+        messages = list(prompt_or_messages)
+
+    parts: list[str] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "") or ""
+        parts.append(f"\u010a<|{role}|>\n{content}")
+    rendered = "".join(parts)
+    if not messages or messages[-1].get("role") != "assistant":
+        rendered += CHATML_ASSISTANT_HEADER
+    return rendered
+
+
+def strip_chatml_response(text: str) -> str:
+    r"""Clean a decoded model response.
+
+    Truncates at the first end-of-turn / control artifact (``'\u010a\u010a'``,
+    ``'\u010c\u010c'``, ``<|end_of_turn|>``, ``<|eos|>``, ``<|unk|>``) and
+    strips trailing newline / turn-start / whitespace characters left by the
+    end-of-turn pattern.
+    """
+    cut = len(text)
+    for marker in _CHATML_STRIP_MARKERS:
+        idx = text.find(marker)
+        if idx != -1 and idx < cut:
+            cut = idx
+    return text[:cut].rstrip("\n\r\u010a").rstrip()
+
+
+def _resolve_unk_token_id(tokenizer: Any) -> int | None:
+    """Resolve the ``<|unk|>`` token id from a CopperTokenizer-like object.
+
+    The :class:`CopperTokenizer` wrapper does not expose ``token_to_id``;
+    the id is read through its underlying ``tokenizers.Tokenizer`` (``_tok``).
+    Test doubles / alternative wrappers that expose ``token_to_id`` directly
+    are supported as a fallback.
+    """
+    native = getattr(tokenizer, "_tok", None)
+    if native is not None:
+        return native.token_to_id("<|unk|>")
+    resolver = getattr(tokenizer, "token_to_id", None)
+    if callable(resolver):
+        return resolver("<|unk|>")
+    return None
+
+
+def _decode_tokens_penalized(
+    model: Any,
+    input_ids: Any,
+    max_new_tokens: int = 128,
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
+    temperature: float = 0.0,
+    stop_token_ids: list[int] | None = None,
+    ban_token_ids: list[int] | None = None,
+):
+    r"""Yield newly decoded token IDs one at a time with KV-cache decoding.
+
+    Mirrors :meth:`CopperForCausalLM.generate`'s decoding steps (same forward
+    calls, same KV-cache updates) and adds two protections against the
+    degenerate newline/token-loop collapse observed on raw unformatted
+    prompts:
+
+    * ``repetition_penalty`` -- HF-style: at every step the logits of tokens
+      already present in the context are divided (positive logits) or
+      multiplied (negative logits) by the penalty;
+    * ``stop_token_ids`` -- decoding halts the moment one of these tokens is
+      predicted; the stop token is NOT yielded.
+    """
+    import torch
+
+    stop_set = set(stop_token_ids) if stop_token_ids else set()
+    ban_set = set(ban_token_ids) if ban_token_ids else set()
+    generated = input_ids.clone()
+    past_key_values = None
+    n_new = 0
+
+    while n_new < max_new_tokens:
+        with torch.no_grad():
+            if past_key_values is None:
+                out = model(input_ids=generated, use_cache=True)
+                logits = out["logits"][:, -1, :]
+                past_key_values = out["past_key_values"]
+            else:
+                out = model(
+                    input_ids=generated[:, -1:],
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                logits = out["logits"][:, -1, :]
+                past_key_values = out["past_key_values"]
+
+            logits = logits.float()
+            if repetition_penalty != 1.0:
+                seen = torch.unique(generated[0])
+                seen_logits = logits[0, seen]
+                logits[0, seen] = torch.where(
+                    seen_logits > 0,
+                    seen_logits / repetition_penalty,
+                    seen_logits * repetition_penalty,
+                )
+            for tid in ban_set:
+                logits[:, tid] = float("-inf")
+
+            if temperature > 0.0:
+                probs = torch.softmax(logits / temperature, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+            else:
+                next_token = logits.argmax(dim=-1, keepdim=True)
+
+        if int(next_token[0]) in stop_set:
+            return
+        yield int(next_token[0])
+        generated = torch.cat([generated, next_token], dim=1)
+        n_new += 1
+
+
+def _generate_with_repetition_penalty(
+    model: Any,
+    input_ids: Any,
+    max_new_tokens: int = 128,
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
+    temperature: float = 0.0,
+    stop_token_ids: list[int] | None = None,
+    ban_token_ids: list[int] | None = None,
+) -> Any:
+    """Non-streaming wrapper around :func:`_decode_tokens_penalized`.
+
+    Returns the full ``[prompt + generated]`` token tensor (stop tokens
+    excluded).
+    """
+    import torch
+
+    out = input_ids.clone()
+    for token_id in _decode_tokens_penalized(
+        model,
+        input_ids,
+        max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        temperature=temperature,
+        stop_token_ids=stop_token_ids,
+        ban_token_ids=ban_token_ids,
+    ):
+        out = torch.cat(
+            [out, torch.tensor([[token_id]], dtype=torch.long, device=out.device)],
+            dim=1,
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # OpenAI-compatible request/response models
 # ---------------------------------------------------------------------------
 
@@ -49,6 +252,7 @@ class ChatCompletionRequest(BaseModel):
     max_new_tokens: int = 128
     temperature: float = 0.7
     stream: bool = False
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY
 
 
 class EditSpanRequest(BaseModel):
@@ -59,6 +263,7 @@ class EditSpanRequest(BaseModel):
     instruction: str
     active_app: str = "generic_editor"
     mode: str = "cursor_span_edit"  # cursor_span_edit | editor_tool_call
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY
 
 
 class EditSpanResponse(BaseModel):
@@ -194,41 +399,84 @@ def _build_screen_aware_prompt(
     ]
 
 
-def _run_pytorch_inference(messages: list[dict], max_new_tokens: int = 128) -> str:
-    """Run inference with the loaded PyTorch model."""
+def _run_pytorch_inference(
+    messages: list[dict],
+    max_new_tokens: int = 128,
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
+    temperature: float = 0.0,
+    stop_token_ids: list[int] | None = None,
+) -> str:
+    """Run inference with the loaded PyTorch model.
+
+    Chat/instruction prompts are wrapped in ChatML turn markers (idempotent
+    for prompts that already contain them), generation stops at <|eos|> /
+    end-of-turn / <|unk|> tokens, trailing markers are stripped, and a
+    HF-style repetition penalty (default 1.15) prevents the degenerate
+    newline/token-loop collapse.
+    """
     import torch
 
     tokenizer = _tokenizer
     if tokenizer is None:
         raise RuntimeError("Tokenizer not loaded")
 
-    chatml_str = tokenizer.format_chatml(messages)
+    chatml_str = format_chatml_prompt(messages)
     input_ids = tokenizer.encode(chatml_str, add_bos=False, add_eos=False)
 
     device = next(_model.parameters()).device
     input_tensor = torch.tensor([input_ids], dtype=torch.long).to(device)
 
-    # Resolve and ban the <|unk|> token ID during decoding
-    unk_id = tokenizer.token_to_id("<|unk|>")
-    # coPPeR-2B checkpoints with an MTP head use self-speculative greedy decoding
-    # (verified token-for-token identical to standard greedy generate()).
-    generate_fn = _model.generate
-    if getattr(_model.config, "mtp_steps", 0) > 0:
-        generate_fn = _model.generate_with_mtp
-    with torch.no_grad():
-        outputs = generate_fn(
+    unk_id = _resolve_unk_token_id(tokenizer)
+    stop_ids = (
+        list(stop_token_ids)
+        if stop_token_ids is not None
+        else list(DEFAULT_STOP_TOKEN_IDS)
+    )
+    # <|unk|> is the end-of-turn artifact this tokenizer actually emits (the
+    # SFT packer's trailing suffix encodes to [1, 154, 1, 154]); when it is a
+    # stop token we let the model emit it and truncate at it, instead of
+    # banning it (which would push decoding past the real end-of-turn).
+    ban_ids: list[int] = []
+    if unk_id is not None and unk_id not in stop_ids:
+        ban_ids.append(unk_id)
+
+    use_mtp = getattr(_model.config, "mtp_steps", 0) > 0
+    if repetition_penalty == 1.0 and temperature == 0.0:
+        # Fast path: model-native greedy generation -- self-speculative
+        # (generate_with_mtp, verified token-for-token identical) when an MTP
+        # head is present -- followed by truncation at the first stop token.
+        generate_fn = _model.generate_with_mtp if use_mtp else _model.generate
+        with torch.no_grad():
+            outputs = generate_fn(
+                input_tensor,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,  # greedy for deterministic editing
+                eos_token_id=tokenizer.eos_token_id,
+                ban_token_ids=ban_ids,
+            )
+        generated_ids = outputs[0][input_tensor.shape[1] :].tolist()
+        for stop_id in stop_ids:
+            if stop_id in generated_ids:
+                generated_ids = generated_ids[: generated_ids.index(stop_id)]
+    else:
+        # Penalized path: custom KV-cache loop so the repetition penalty and
+        # stop tokens take effect at every decoding step.
+        outputs = _generate_with_repetition_penalty(
+            _model,
             input_tensor,
             max_new_tokens=max_new_tokens,
-            temperature=0.0,  # greedy for deterministic editing
-            eos_token_id=tokenizer.eos_token_id,
-            ban_token_ids=[unk_id],
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            stop_token_ids=stop_ids,
+            ban_token_ids=ban_ids,
         )
+        generated_ids = outputs[0][input_tensor.shape[1] :].tolist()
 
-    generated_ids = outputs[0][input_tensor.shape[1] :].tolist()
     result = tokenizer.decode(generated_ids)
 
-    # Strip any stray <|unk|> substrings from decoded text
+    # Strip any stray <|unk|> substrings and end-of-turn artifacts
     result = result.replace("<|unk|>", "")
+    result = strip_chatml_response(result)
     return result
 
 
@@ -304,6 +552,7 @@ async def _stream_pytorch_responses(
     messages: list[dict],
     max_new_tokens: int = 128,
     temperature: float = 0.7,
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
 ) -> AsyncGenerator[str, None]:
     """Token-by-token SSE stream for PyTorch inference."""
     import torch
@@ -315,29 +564,30 @@ async def _stream_pytorch_responses(
     if tokenizer is None:
         raise RuntimeError("Tokenizer not loaded")
 
-    chatml_str = tokenizer.format_chatml(messages)
+    chatml_str = format_chatml_prompt(messages)
     input_ids = tokenizer.encode(chatml_str, add_bos=False, add_eos=False)
 
     device = next(_model.parameters()).device
     input_tensor = torch.tensor([input_ids], dtype=torch.long).to(device)
 
-    unk_id = tokenizer.token_to_id("<|unk|>")
+    unk_id = _resolve_unk_token_id(tokenizer)
+    stop_ids = DEFAULT_STOP_TOKEN_IDS
+    ban_ids: list[int] = []
+    if unk_id is not None and unk_id not in stop_ids:
+        ban_ids.append(unk_id)
 
-    with torch.no_grad():
-        outputs = _model.generate(
-            input_tensor,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            eos_token_id=tokenizer.eos_token_id,
-            ban_token_ids=[unk_id] if unk_id is not None else [],
-        )
-
-    generated_ids = outputs[0][input_tensor.shape[1] :].tolist()
-
-    # Emit tokens one at a time as SSE chunks
-    for i, token_id in enumerate(generated_ids):
-        if token_id == tokenizer.eos_token_id:
-            break
+    # Emit tokens one at a time as SSE chunks; decoding stops at <|eos|> /
+    # end-of-turn / <|unk|> and applies the repetition penalty per step.
+    emitted = 0
+    for token_id in _decode_tokens_penalized(
+        _model,
+        input_tensor,
+        max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        temperature=temperature,
+        stop_token_ids=stop_ids,
+        ban_token_ids=ban_ids,
+    ):
         token_text = tokenizer.decode([token_id])
         # Strip <|unk|> from each emitted chunk
         token_text = token_text.replace("<|unk|>", "")
@@ -345,17 +595,18 @@ async def _stream_pytorch_responses(
             continue
         yield _sse_event(
             {
-                "id": f"chatcmpl-{i}",
+                "id": f"chatcmpl-{emitted}",
                 "object": "chat.completion.chunk",
                 "created": 0,
                 "model": "copper-1b",
                 "choices": [{"index": 0, "delta": {"content": token_text}}],
             }
         )
+        emitted += 1
 
     yield _sse_event(
         {
-            "id": f"chatcmpl-{len(generated_ids)}",
+            "id": f"chatcmpl-{emitted}",
             "object": "chat.completion.chunk",
             "created": 0,
             "model": "copper-1b",
@@ -435,7 +686,9 @@ async def edit_span(req: EditSpanRequest) -> EditSpanResponse:
     )
 
     if _backend_mode == "pytorch":
-        result = _run_pytorch_inference(messages)
+        result = _run_pytorch_inference(
+            messages, repetition_penalty=req.repetition_penalty
+        )
     elif _backend_mode == "llama_cpp_proxy":
         chatml_str = _tokenizer.format_chatml(messages)  # type: ignore[name-defined]
         result = _run_llama_cpp_proxy(chatml_str)
@@ -514,7 +767,10 @@ async def chat_completions(req: ChatCompletionRequest):
 
         return StreamingResponse(
             _stream_pytorch_responses(
-                messages_dicts, req.max_new_tokens, req.temperature
+                messages_dicts,
+                req.max_new_tokens,
+                req.temperature,
+                req.repetition_penalty,
             ),
             media_type="text/event-stream",
         )
@@ -522,7 +778,9 @@ async def chat_completions(req: ChatCompletionRequest):
     # Non-streaming: run full inference and return JSON response
     if _backend_mode == "pytorch":
         result = _run_pytorch_inference(
-            messages_dicts, max_new_tokens=req.max_new_tokens
+            messages_dicts,
+            max_new_tokens=req.max_new_tokens,
+            repetition_penalty=req.repetition_penalty,
         )
     elif _backend_mode == "llama_cpp_proxy":
         chatml_str = _tokenizer.format_chatml(messages_dicts)  # type: ignore[name-defined]
@@ -591,7 +849,12 @@ async def edit_stream(req: ChatCompletionRequest):
     messages_dicts = [{"role": m.role, "content": m.content} for m in req.messages]
 
     return StreamingResponse(
-        _stream_pytorch_responses(messages_dicts, req.max_new_tokens, req.temperature),
+        _stream_pytorch_responses(
+            messages_dicts,
+            req.max_new_tokens,
+            req.temperature,
+            req.repetition_penalty,
+        ),
         media_type="text/event-stream",
     )
 
