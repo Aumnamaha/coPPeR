@@ -2,6 +2,7 @@
 
 export type ModelSource =
   | "copper_base"
+  | "copper_pytorch"
   | "local_gguf"
   | "lm_studio"
   | "ollama"

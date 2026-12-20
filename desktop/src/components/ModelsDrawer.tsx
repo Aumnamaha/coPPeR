@@ -28,6 +28,7 @@ function SourceBadge({ model }: { model: InstalledModel }) {
     );
   }
   const label: Record<string, string> = {
+    copper_pytorch: "coPPeR PyTorch",
     local_gguf: "Local GGUF",
     lm_studio: "LM Studio",
     ollama: "Ollama",

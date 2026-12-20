@@ -4,6 +4,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ApplyOutcome,
   BackendStatus,
@@ -36,6 +37,49 @@ export async function invokeCmd<T>(
     return mockInvoke<T>(cmd, args);
   }
   return invoke<T>(cmd, args);
+}
+
+export interface PickModelFileResult {
+  /** Selected absolute path, or null when the user cancelled. */
+  path: string | null;
+  /** Human-readable error when the picker itself failed (null on success/cancel). */
+  error: string | null;
+}
+
+/**
+ * Opens the native OS file picker filtered to coPPeR model weights via
+ * `@tauri-apps/plugin-dialog`. Outside the Tauri shell (browser preview)
+ * it reports a clean error instead of throwing.
+ */
+export async function pickModelFile(): Promise<PickModelFileResult> {
+  if (!isTauriRuntime()) {
+    return {
+      path: null,
+      error: "The native file picker is only available in the installed desktop app.",
+    };
+  }
+  try {
+    const selected = await openNativeDialog({
+      title: "Choose coPPeR Model File",
+      multiple: false,
+      directory: false,
+      filters: [
+        {
+          name: "coPPeR Model Weights",
+          extensions: ["gguf", "pt", "pth", "safetensors"],
+        },
+      ],
+    });
+    if (selected === null) {
+      return { path: null, error: null };
+    }
+    return {
+      path: typeof selected === "string" ? selected : String(selected),
+      error: null,
+    };
+  } catch (err) {
+    return { path: null, error: `Could not open the file picker: ${String(err)}` };
+  }
 }
 
 export async function onEvent<T>(

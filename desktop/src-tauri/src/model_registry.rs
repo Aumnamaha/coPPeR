@@ -28,6 +28,8 @@ pub const KEYRING_SERVICE: &str = "coPPeR-Desktop";
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
     CopperBase,
+    /// PyTorch/Safetensors compulsory coPPeR checkpoint (`.pt`, `.pth`, `.safetensors`).
+    CopperPytorch,
     LocalGguf,
     LmStudio,
     Ollama,
@@ -138,6 +140,72 @@ pub fn validate_gguf_file(path: &Path) -> Result<GgufInfo, String> {
     validate_gguf_header(&head)
 }
 
+/// Validates a PyTorch/Safetensors checkpoint: the file must be non-empty;
+/// `.safetensors` files must additionally carry a parsable JSON metadata
+/// header (first 8 bytes = little-endian header length).
+pub fn validate_checkpoint_file(path: &Path) -> Result<u64, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let len = meta.len();
+    if len == 0 {
+        return Err(format!(
+            "{} is empty — not a valid model checkpoint",
+            path.display()
+        ));
+    }
+    if file_ext_lower(path) == "safetensors" {
+        validate_safetensors_header(path, len)?;
+    }
+    Ok(len)
+}
+
+fn validate_safetensors_header(path: &Path, len: u64) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head)
+        .map_err(|_| format!("{} has a truncated safetensors header", path.display()))?;
+    let header_len = u64::from_le_bytes(head) as usize;
+    if header_len == 0 || 8 + header_len as u64 > len {
+        return Err(format!(
+            "{} has an invalid safetensors header length",
+            path.display()
+        ));
+    }
+    let mut buf = vec![0u8; header_len];
+    file.read_exact(&mut buf)
+        .map_err(|_| format!("{} has a truncated safetensors header", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&buf)
+        .map_err(|_| format!("{} has a non-JSON safetensors header", path.display()))?;
+    if value.as_object().is_none() {
+        return Err(format!(
+            "{} has a non-object safetensors header",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a model file by extension: GGUF v3 header for `.gguf`,
+/// checkpoint validation for `.pt` / `.pth` / `.safetensors`.
+pub fn validate_model_file(path: &Path) -> Result<(), String> {
+    match file_ext_lower(path).as_str() {
+        "gguf" => {
+            validate_gguf_file(path)?;
+            Ok(())
+        }
+        "pt" | "pth" | "safetensors" => {
+            validate_checkpoint_file(path)?;
+            Ok(())
+        }
+        other => Err(format!("unsupported model file extension: .{other}")),
+    }
+}
+
+/// `true` when the file is a PyTorch/Safetensors checkpoint (runtime tag
+/// `copper_pytorch`) rather than a GGUF.
+pub fn is_pytorch_checkpoint(path: &Path) -> bool {
+    matches!(file_ext_lower(path).as_str(), "pt" | "pth" | "safetensors")
+}
+
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -179,6 +247,89 @@ pub fn detect_copper_export(repo_root: &Path) -> Option<PathBuf> {
         return Some(f16);
     }
     None
+}
+
+/// Model-file extensions accepted for compulsory base model import.
+pub const COPPER_MODEL_EXTS: [&str; 4] = ["gguf", "pt", "pth", "safetensors"];
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// `true` when `path` is a coPPeR model file (`copper*` prefix + supported
+/// extension). Used by the silent standard-location scan.
+pub fn is_copper_model_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name.starts_with("copper") && COPPER_MODEL_EXTS.contains(&file_ext_lower(path).as_str())
+}
+
+/// Lower rank = preferred during auto-detection (q8_0 GGUF first).
+pub fn detection_rank(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match file_ext_lower(path).as_str() {
+        "gguf" if name.contains("q8_0") => 0,
+        "gguf" => 1,
+        "safetensors" => 2,
+        _ => 3,
+    }
+}
+
+/// Silently scans the standard locations for a coPPeR model file:
+/// the app models dir, the executable directory, the per-app APPDATA /
+/// LOCALAPPDATA folders, the user's Downloads folder, and `exports/` +
+/// `checkpoints/` relative to the repo root and the current directory.
+/// Internal paths must never be surfaced in user-facing messages.
+pub fn detect_copper_base(state: &AppState) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![state.models_dir.clone()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(root) = std::env::var(var) {
+            dirs.push(
+                Path::new(&root)
+                    .join("com.aumnamaha.copperdesktop")
+                    .join("models"),
+            );
+        }
+    }
+    if let Ok(root) = std::env::var("USERPROFILE") {
+        dirs.push(Path::new(&root).join("Downloads"));
+    }
+    dirs.push(state.repo_root.join("exports"));
+    dirs.push(state.repo_root.join("checkpoints"));
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("exports"));
+        dirs.push(cwd.join("checkpoints"));
+    }
+
+    let mut best: Option<(u8, PathBuf)> = None;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || !is_copper_model_file(&path) {
+                continue;
+            }
+            let rank = detection_rank(&path);
+            if best.as_ref().map_or(true, |(b, _)| rank < *b) {
+                best = Some((rank, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /* ------------------------------------------------------------------ */
@@ -564,8 +715,9 @@ pub fn install_or_import_copper_base(
     } else {
         let src = match source_path {
             Some(p) => PathBuf::from(p),
-            None => detect_copper_export(&state.repo_root).ok_or_else(|| {
-                "no local coPPeR GGUF auto-detected; provide a path or URL".to_string()
+            None => detect_copper_base(state).ok_or_else(|| {
+                "no local coPPeR model file was found; choose a model file or a download URL"
+                    .to_string()
             })?,
         };
         if !src.is_file() {
@@ -578,13 +730,13 @@ pub fn install_or_import_copper_base(
                 "copying",
                 0,
                 None,
-                "Copying local GGUF…",
+                "Copying local model file…",
             ),
         );
         copy_file_with_progress(app, &src, &dest)?
     };
 
-    // Stage 2: validate GGUF v3 header.
+    // Stage 2: validate the model file (GGUF v3 header or checkpoint).
     emit_progress(
         app,
         &progress_event(
@@ -592,10 +744,10 @@ pub fn install_or_import_copper_base(
             "validating",
             total_bytes,
             Some(total_bytes),
-            "Validating GGUF v3 header…",
+            "Validating model file…",
         ),
     );
-    validate_gguf_file(&dest)?;
+    validate_model_file(&dest)?;
 
     // Stage 3: SHA-256.
     emit_progress(
@@ -621,16 +773,33 @@ pub fn install_or_import_copper_base(
             "Registering compulsory base model…",
         ),
     );
+    // PyTorch/Safetensors checkpoints are tagged with the `copper_pytorch`
+    // runtime; GGUF weights keep the classic `copper_base` source.
+    let pytorch = is_pytorch_checkpoint(&dest);
+    let source = if pytorch {
+        ModelSource::CopperPytorch
+    } else {
+        ModelSource::CopperBase
+    };
+    let quantization = quantization_from_file_name(&dest_name);
+    let name = if pytorch {
+        format!(
+            "coPPeR ({})",
+            quantization.clone().unwrap_or_else(|| "PyTorch".into())
+        )
+    } else {
+        format!(
+            "coPPeR-1B ({})",
+            quantization.clone().unwrap_or_else(|| "GGUF".into())
+        )
+    };
     let record = NewModelRecord {
         id: COPPER_BASE_MODEL_ID.to_string(),
-        name: format!(
-            "coPPeR-1B ({})",
-            quantization_from_file_name(&dest_name).unwrap_or_else(|| "GGUF".into())
-        ),
-        source: ModelSource::CopperBase,
+        name,
+        source: source.clone(),
         path: Some(dest.display().to_string()),
         endpoint: None,
-        quantization: quantization_from_file_name(&dest_name),
+        quantization,
         size_bytes: Some(total_bytes as i64),
         sha256: Some(sha.clone()),
         is_compulsory_base: true,
@@ -654,7 +823,7 @@ pub fn install_or_import_copper_base(
     Ok(InstalledModel {
         id: COPPER_BASE_MODEL_ID.to_string(),
         name: record.name,
-        source: ModelSource::CopperBase,
+        source,
         path: Some(dest.display().to_string()),
         endpoint: None,
         quantization: record.quantization,
@@ -787,7 +956,7 @@ type InstalledModelRow = (String, Option<String>, Option<i64>, Option<String>, i
 #[tauri::command]
 pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStatus, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let auto = detect_copper_export(&state.repo_root).map(|p| p.display().to_string());
+    let auto = detect_copper_base(&state).map(|p| p.display().to_string());
     let row: Option<InstalledModelRow> = conn
         .query_row(
             "SELECT path, quantization, size_bytes, sha256, is_compulsory_base
@@ -829,7 +998,8 @@ pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStat
             quantization: None,
             size_bytes: None,
             sha256_prefix: None,
-            message: "coPPeR base model not installed. Import the local GGUF from the repo exports/ folder or download it.".to_string(),
+            message: "coPPeR base model not installed yet. Choose a local coPPeR model file (.gguf, .pt, or .safetensors) or download the official coPPeR release weights to get started."
+                .to_string(),
         }),
     }
 }
@@ -1068,5 +1238,113 @@ mod tests {
             Some("F16")
         );
         assert_eq!(quantization_from_file_name("random.bin"), None);
+    }
+
+    fn temp_file(tag: &str, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("copper-mr-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn copper_model_file_detection_rules() {
+        assert!(is_copper_model_file(Path::new("copper-1b-q8_0.gguf")));
+        assert!(is_copper_model_file(Path::new("Copper-2B.pt")));
+        assert!(is_copper_model_file(Path::new("copper.safetensors")));
+        assert!(!is_copper_model_file(Path::new("qwen-7b.gguf")));
+        assert!(!is_copper_model_file(Path::new("copper-model.bin")));
+        // q8_0 GGUF ranks first, then GGUF, then safetensors, then other.
+        assert!(
+            detection_rank(Path::new("copper-1b-q8_0.gguf"))
+                < detection_rank(Path::new("copper-1b-f16.gguf"))
+        );
+        assert!(
+            detection_rank(Path::new("copper-1b-f16.gguf"))
+                < detection_rank(Path::new("copper.safetensors"))
+        );
+        assert!(
+            detection_rank(Path::new("copper.safetensors"))
+                < detection_rank(Path::new("copper.pth"))
+        );
+    }
+
+    #[test]
+    fn empty_checkpoint_file_rejected() {
+        let path = temp_file("empty", "copper-empty.pt");
+        File::create(&path).unwrap();
+        let err = validate_checkpoint_file(&path).unwrap_err();
+        assert!(err.contains("empty"), "unexpected error: {err}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nonempty_pt_checkpoint_accepted() {
+        let path = temp_file("pt", "copper-1b.pt");
+        fs::write(&path, b"PK\x03\x04fake-zip-body").unwrap();
+        let len = validate_checkpoint_file(&path).unwrap();
+        assert_eq!(len, 17);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn valid_safetensors_header_accepted() {
+        let path = temp_file("st-ok", "copper.safetensors");
+        let header = b"{\"__metadata__\":{}}";
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(b"\x00\x01\x02weights");
+        fs::write(&path, bytes).unwrap();
+        assert!(validate_checkpoint_file(&path).is_ok());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncated_or_invalid_safetensors_header_rejected() {
+        // Header length exceeds the file size.
+        let path = temp_file("st-trunc", "copper-trunc.safetensors");
+        let mut bytes = 500u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"short");
+        fs::write(&path, bytes).unwrap();
+        let err = validate_checkpoint_file(&path).unwrap_err();
+        assert!(err.contains("header"), "unexpected error: {err}");
+
+        // Header length valid but not JSON.
+        let path2 = temp_file("st-nojson", "copper-nojson.safetensors");
+        let mut bytes2 = 4u64.to_le_bytes().to_vec();
+        bytes2.extend_from_slice(b"!!!!");
+        fs::write(&path2, bytes2).unwrap();
+        let err2 = validate_checkpoint_file(&path2).unwrap_err();
+        assert!(err2.contains("JSON"), "unexpected error: {err2}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn validate_model_file_dispatches_by_extension() {
+        // .gguf goes through the GGUF v3 validator.
+        let path = temp_file("dispatch", "copper-dispatch.gguf");
+        fs::write(&path, synthetic_gguf(3, 1, 1)).unwrap();
+        assert!(validate_model_file(&path).is_ok());
+        let _ = fs::remove_file(&path);
+
+        // Unsupported extensions are rejected.
+        let bad = temp_file("dispatch", "copper-dispatch.bin");
+        fs::write(&bad, b"data").unwrap();
+        let err = validate_model_file(&bad).unwrap_err();
+        assert!(err.contains("unsupported"), "unexpected error: {err}");
+        let _ = fs::remove_file(&bad);
+    }
+
+    #[test]
+    fn pytorch_checkpoint_tagging() {
+        assert!(is_pytorch_checkpoint(Path::new("copper-1b.pt")));
+        assert!(is_pytorch_checkpoint(Path::new("copper-1b.pth")));
+        assert!(is_pytorch_checkpoint(Path::new("copper.safetensors")));
+        assert!(!is_pytorch_checkpoint(Path::new("copper-1b-q8_0.gguf")));
+        // serde tag is snake_case `copper_pytorch`.
+        assert_eq!(
+            serde_json::to_string(&ModelSource::CopperPytorch).unwrap(),
+            "\"copper_pytorch\""
+        );
     }
 }

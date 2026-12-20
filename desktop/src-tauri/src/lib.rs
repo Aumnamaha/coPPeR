@@ -216,6 +216,7 @@ pub fn run() {
     let state = AppState::new().expect("failed to initialise coPPeR Desktop state");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .manage(webview2_hooks::DeferredTabQueue::default())
         .manage(Mutex::new(webview2_hooks::UrlDedupGate::new(
