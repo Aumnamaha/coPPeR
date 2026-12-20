@@ -73,3 +73,9 @@ PSHistory.txt
 dist/
 build/pyinstaller/
 *.spec
+
+# Desktop app (Tauri v2 + React)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/

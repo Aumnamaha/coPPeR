@@ -1,0 +1,454 @@
+/**
+ * coPPeR Desktop root layout: top bar (active model pill, backend status +
+ * start button, Models toggle, download popover), document sidebar, and the
+ * chat-to-edit workspace. Coordinates `set_overlay_hidden` whenever a
+ * modal/drawer opens so the WebView2 overlay never bleeds over native UI.
+ */
+import { useCallback, useEffect, useState } from "react";
+import type {
+  ApplyOutcome,
+  BaseModelStatus,
+  BackendStatus,
+  ChatMessage,
+  ChatTurn,
+  InstalledModel,
+  ProtocolInspectResult,
+  ProposedEditDiff,
+  UploadedDocument,
+} from "./types/copper";
+import { invokeCmd } from "./lib/tauriClient";
+import BaseModelGateModal from "./components/BaseModelGateModal";
+import ModelsDrawer from "./components/ModelsDrawer";
+import DocumentSidebar from "./components/DocumentSidebar";
+import ChatEditWorkspace from "./components/ChatEditWorkspace";
+
+let idCounter = 0;
+function nextId(prefix: string): string {
+  idCounter += 1;
+  return `${prefix}-${Date.now()}-${idCounter}`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+export default function App() {
+  const [baseStatus, setBaseStatus] = useState<BaseModelStatus | null>(null);
+  const [models, setModels] = useState<InstalledModel[]>([]);
+  const [documents, setDocuments] = useState<UploadedDocument[]>([]);
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [backend, setBackend] = useState<BackendStatus | null>(null);
+  const [showModels, setShowModels] = useState(false);
+  const [showDownloads, setShowDownloads] = useState(false);
+  const [installingBase, setInstallingBase] = useState(false);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [startingBackend, setStartingBackend] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const activeModel = models.find((m) => m.is_active) ?? null;
+  const baseInstalled = baseStatus?.installed === true;
+  const gateOpen = baseStatus !== null && !baseInstalled;
+
+  /* `set_overlay_hidden` coordination: hide the WebView2 overlay whenever a
+     modal/drawer is open so native popups (file dialogs, installers) render
+     cleanly on top. */
+  const syncOverlay = useCallback((overlayHidden: boolean) => {
+    void invokeCmd("set_overlay_hidden", { hidden: overlayHidden }).catch(
+      () => {
+        /* preview mode: command not available */
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    syncOverlay(gateOpen || showModels || showDownloads);
+  }, [gateOpen, showModels, showDownloads, syncOverlay]);
+
+  const refreshBaseStatus = useCallback(async () => {
+    const status = await invokeCmd<BaseModelStatus>("get_base_model_status");
+    setBaseStatus(status);
+    return status;
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    const list = await invokeCmd<InstalledModel[]>("list_available_models");
+    setModels(list);
+    return list;
+  }, []);
+
+  const refreshDocuments = useCallback(async () => {
+    const list = await invokeCmd<UploadedDocument[]>("list_documents");
+    setDocuments(list);
+  }, []);
+
+  const refreshBackend = useCallback(async () => {
+    const status = await invokeCmd<BackendStatus>("get_backend_status");
+    setBackend(status);
+    return status;
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      await refreshBaseStatus();
+      await refreshModels();
+      await refreshDocuments();
+      await refreshBackend();
+    })().catch(() => setNotice("Failed to initialize desktop state."));
+  }, [refreshBaseStatus, refreshModels, refreshDocuments, refreshBackend]);
+
+  /* ---------------- base model gate ---------------- */
+
+  const installBase = async (sourcePath: string | null, url?: string) => {
+    setInstallingBase(true);
+    try {
+      await invokeCmd("install_copper_base", {
+        sourcePath: sourcePath ?? null,
+        url: url ?? null,
+      });
+      await refreshBaseStatus();
+      await refreshModels();
+    } catch (err) {
+      setNotice(`Base model install failed: ${String(err)}`);
+    } finally {
+      setInstallingBase(false);
+    }
+  };
+
+  /* ---------------- models ---------------- */
+
+  const setActive = async (id: string) => {
+    await invokeCmd("set_active_model", { modelId: id });
+    await refreshModels();
+  };
+
+  const deleteModel = async (id: string) => {
+    try {
+      await invokeCmd("delete_model", { modelId: id });
+      await refreshModels();
+    } catch (err) {
+      setNotice(String(err));
+    }
+  };
+
+  const probeModels = async () => {
+    setProbing(true);
+    try {
+      await refreshModels();
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const storeKey = async (id: string, key: string) => {
+    try {
+      await invokeCmd("store_model_api_key", { modelId: id, key });
+      setNotice("API key stored in the OS keychain.");
+    } catch (err) {
+      setNotice(String(err));
+    }
+  };
+
+  /* ---------------- backend ---------------- */
+
+  const startBackend = async () => {
+    setStartingBackend(true);
+    try {
+      const detail = await invokeCmd<string>("start_local_backend");
+      setNotice(detail);
+      await refreshBackend();
+    } catch (err) {
+      setNotice(`Backend start failed: ${String(err)}`);
+    } finally {
+      setStartingBackend(false);
+    }
+  };
+
+  /* ---------------- documents ---------------- */
+
+  const uploadFiles = async (files: File[]) => {
+    setUploadBusy(true);
+    try {
+      for (const file of files) {
+        const bytesBase64 = await fileToBase64(file);
+        await invokeCmd("upload_document", {
+          fileName: file.name,
+          bytesBase64,
+        });
+      }
+      await refreshDocuments();
+    } catch (err) {
+      setNotice(`Upload failed: ${String(err)}`);
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
+  const deleteDocument = async (id: string) => {
+    try {
+      await invokeCmd("delete_document", { docId: id });
+      setSelectedDocIds((ids) => ids.filter((d) => d !== id));
+      await refreshDocuments();
+    } catch (err) {
+      setNotice(String(err));
+    }
+  };
+
+  const inspectDocument = async (id: string) => {
+    try {
+      const result = await invokeCmd<ProtocolInspectResult>("inspect_document", {
+        docId: id,
+      });
+      setNotice(
+        `${result.file_name}: ${result.message} (rule: ${result.rule}, sections: ${result.sections.length})`,
+      );
+    } catch (err) {
+      setNotice(String(err));
+    }
+  };
+
+  const toggleSelect = (id: string) => {
+    setSelectedDocIds((ids) =>
+      ids.includes(id) ? ids.filter((d) => d !== id) : [...ids, id],
+    );
+  };
+
+  /* ---------------- chat-to-edit ---------------- */
+
+  const pushMessage = (msg: ChatMessage) => {
+    setMessages((prev) => [...prev, msg]);
+  };
+
+  const sendChat = async (text: string) => {
+    pushMessage({
+      id: nextId("msg"),
+      role: "user",
+      text,
+      snippets: [],
+      proposed_edit: null,
+      created_at: new Date().toISOString(),
+    });
+    setChatBusy(true);
+    try {
+      const turn = await invokeCmd<ChatTurn>("chat_and_prepare_edit", {
+        message: text,
+        docIds: selectedDocIds,
+      });
+      pushMessage({
+        id: nextId("msg"),
+        role: "bot",
+        text: turn.answer,
+        snippets: turn.snippets,
+        proposed_edit: turn.proposed_edit,
+        created_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      pushMessage({
+        id: nextId("msg"),
+        role: "bot",
+        text: `Chat failed: ${String(err)}`,
+        snippets: [],
+        proposed_edit: null,
+        created_at: new Date().toISOString(),
+      });
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const applyEdit = async (edit: ProposedEditDiff) => {
+    try {
+      const outcome = await invokeCmd<ApplyOutcome>("confirm_apply_edit", {
+        docId: edit.doc_id,
+        oldText: edit.old_text,
+        newText: edit.new_text,
+      });
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.proposed_edit?.edit_id === edit.edit_id
+            ? {
+                ...msg,
+                proposed_edit: {
+                  ...edit,
+                  status: outcome.ok ? "applied" : "blocked",
+                  backup_path: outcome.backup_path,
+                  message: outcome.message,
+                },
+              }
+            : msg,
+        ),
+      );
+      if (outcome.ok) await refreshDocuments();
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.proposed_edit?.edit_id === edit.edit_id
+            ? {
+                ...msg,
+                proposed_edit: {
+                  ...edit,
+                  status: "blocked",
+                  message: String(err),
+                },
+              }
+            : msg,
+        ),
+      );
+    }
+  };
+
+  const rejectEdit = (edit: ProposedEditDiff) => {
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.proposed_edit?.edit_id === edit.edit_id
+          ? {
+              ...msg,
+              proposed_edit: {
+                ...edit,
+                status: "rejected",
+                message: "Rejected by user — no file was modified.",
+              },
+            }
+          : msg,
+      ),
+    );
+  };
+
+  /* ---------------- render ---------------- */
+
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex items-center gap-3 border-b border-neutral-800 bg-neutral-900/80 px-4 py-2.5">
+        <h1 className="text-base font-black tracking-tight">
+          co<span className="text-copper-400">PP</span>eR{" "}
+          <span className="text-xs font-normal text-neutral-500">Desktop</span>
+        </h1>
+
+        <button
+          type="button"
+          onClick={() => setShowModels(true)}
+          className="flex items-center gap-1.5 rounded-full border border-neutral-700 px-3 py-1 text-xs transition hover:border-copper-500"
+          title="Open Models section"
+        >
+          <span
+            className={`h-2 w-2 rounded-full ${activeModel ? "bg-emerald-400" : "bg-neutral-600"}`}
+          />
+          <span className="max-w-[180px] truncate font-semibold">
+            {activeModel ? activeModel.name : "No active model"}
+          </span>
+        </button>
+
+        <div className="ml-auto flex items-center gap-2">
+          {backend && (
+            <span
+              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                backend.online
+                  ? "bg-emerald-900/40 text-emerald-300"
+                  : "bg-neutral-800 text-neutral-400"
+              }`}
+              title={backend.detail}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${backend.online ? "bg-emerald-400" : "bg-neutral-500"}`}
+              />
+              coPPeR backend :{backend.port} {backend.online ? "online" : "offline"}
+            </span>
+          )}
+          {backend && !backend.online && (
+            <button
+              type="button"
+              disabled={startingBackend}
+              onClick={startBackend}
+              className="rounded-full bg-copper-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-copper-500 disabled:opacity-50"
+            >
+              {startingBackend ? "Starting…" : "Start Local coPPeR Backend"}
+            </button>
+          )}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowDownloads((v) => !v)}
+              className="rounded-full border border-neutral-700 px-3 py-1 text-[11px] text-neutral-300 transition hover:border-copper-500"
+            >
+              Downloads
+            </button>
+            {showDownloads && (
+              <div className="absolute right-0 top-9 z-30 w-72 rounded-lg border border-neutral-700 bg-neutral-900 p-3 text-xs shadow-xl">
+                <p className="mb-1 font-semibold">Model downloads</p>
+                <p className="text-neutral-400">
+                  Base model imports/downloads report progress through the
+                  setup gate. No pending downloads.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {notice && (
+        <div className="flex items-center justify-between gap-3 border-b border-neutral-800 bg-copper-900/30 px-4 py-1.5 text-xs text-copper-200">
+          <span className="truncate">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 text-copper-300 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      <main className="flex min-h-0 flex-1">
+        <DocumentSidebar
+          documents={documents}
+          selectedDocIds={selectedDocIds}
+          busy={uploadBusy}
+          onUpload={(files) => void uploadFiles(files)}
+          onDelete={(id) => void deleteDocument(id)}
+          onInspect={(id) => void inspectDocument(id)}
+          onToggleSelect={toggleSelect}
+        />
+        <ChatEditWorkspace
+          messages={messages}
+          activeModelName={activeModel?.name ?? "coPPeR base"}
+          busy={chatBusy}
+          selectedDocCount={selectedDocIds.length}
+          onSend={(text) => void sendChat(text)}
+          onApplyEdit={(edit) => void applyEdit(edit)}
+          onRejectEdit={rejectEdit}
+        />
+      </main>
+
+      <ModelsDrawer
+        open={showModels}
+        models={models}
+        probing={probing}
+        onClose={() => setShowModels(false)}
+        onSetActive={(id) => void setActive(id)}
+        onDelete={(id) => void deleteModel(id)}
+        onProbe={() => void probeModels()}
+        onStoreKey={(id, key) => void storeKey(id, key)}
+      />
+
+      {gateOpen && (
+        <BaseModelGateModal
+          status={baseStatus}
+          busy={installingBase}
+          onInstallLocal={(p) => void installBase(p)}
+          onInstallFromUrl={(u) => void installBase(null, u)}
+        />
+      )}
+    </div>
+  );
+}
