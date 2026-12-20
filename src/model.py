@@ -309,14 +309,22 @@ class RotaryEmbedding(nn.Module):
         x: torch.Tensor,
         position_ids: torch.LongTensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (cos, sin) tensors for rotary embedding."""
+        """Return (cos, sin) tensors for rotary embedding.
+
+        Positions are ABSOLUTE (Sub-Prompt 42): a full forward over S tokens
+        uses rows 0..S-1, and a KV-cached step with position_ids=[p] uses
+        row p. The previous conventions (right-aligned start=M-seq_len for
+        full forwards, start=max(position_ids)+1 for cached steps) rotated
+        cached decode steps at positions unrelated to prefill and overflowed
+        the table past row M-1, making KV-cached decoding inconsistent with
+        the full forward no matter how correct the cache itself was.
+        """
+        seq_len = x.shape[2]
         if position_ids is not None:
-            start = position_ids.max().item() + 1
+            start = int(position_ids.min().item())
         else:
-            seq_len = x.shape[2]
-            start = self.cos_sin.shape[0] - seq_len
-            start = max(start, 0)
-        end = min(start + x.shape[2], self.cos_sin.shape[0])
+            start = 0
+        end = min(start + seq_len, self.cos_sin.shape[0])
         chunk = self.cos_sin[start:end]
         cos = chunk[:, :, :, 0].to(x.dtype)
         sin = chunk[:, :, :, 1].to(x.dtype)
@@ -397,11 +405,30 @@ class NGramEmbeddingTable(nn.Module):
 
         return buckets
 
-    def forward(self, input_ids: torch.LongTensor) -> torch.Tensor:
-        """Look up n-gram embeddings and project to hidden_size with gated fusion."""
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        prev_token_ids: torch.LongTensor | None = None,
+    ) -> torch.Tensor:
+        """Look up n-gram embeddings and project to hidden_size with gated fusion.
+
+        Args:
+            input_ids: Token IDs of shape [B, S].
+            prev_token_ids: Optional [B, K] tensor holding the K tokens
+                IMMEDIATELY PRECEDING ``input_ids`` (K >= max(orders) - 1,
+                e.g. the last 2 tokens of the sequence). During KV-cached
+                decoding ``input_ids`` is only the single new token, so
+                without this history x_{t-1}/x_{t-2} would be zero-padded and
+                every n-gram hash after prefill would be corrupted. When
+                provided, bucket indices are computed over
+                ``cat([prev_token_ids, input_ids])`` and sliced back to the
+                last S positions, making the result bit-for-bit identical to
+                running the table on the full uncached sequence.
+        """
         bsz, seq_len = input_ids.shape
         table_device = self.table.weight.device
         proj_device = self.proj.weight.device
+        has_history = prev_token_ids is not None and prev_token_ids.shape[1] > 0
 
         # Accumulate looked-up n-gram features on the projection stack's device/dtype
         ngram_sum = torch.zeros(
@@ -414,7 +441,16 @@ class NGramEmbeddingTable(nn.Module):
 
         for order in self.orders:
             # Hash on the table's device (CPU when offloaded) then look up
-            buckets = self._compute_bucket_indices(input_ids.to(table_device), order)
+            if has_history:
+                combined = torch.cat(
+                    [prev_token_ids.to(table_device), input_ids.to(table_device)],
+                    dim=1,
+                )
+                buckets = self._compute_bucket_indices(combined, order)[:, -seq_len:]
+            else:
+                buckets = self._compute_bucket_indices(
+                    input_ids.to(table_device), order
+                )
             embeddings = self.table(buckets)
             # Transfer only the looked-up activations to the backbone device/dtype
             embeddings = embeddings.to(device=proj_device, dtype=self.proj.weight.dtype)
@@ -593,16 +629,33 @@ class CopperAttention(nn.Module):
         value_states = self._repeat_kv(value_states)
 
         # Scaled dot-product attention.
-        # Always use causal mode. When past_key_value exists, the cache contains
-        # only positions 0..past_len-1 so there's no future leakage anyway.
-        # Using is_causal=True consistently ensures SDPA uses the same algorithm
-        # path for both full-forward and KV-cache generation, avoiding numerical drift.
-        attn_output = F.scaled_dot_product_attention(
-            query_states,
-            key_states,
-            value_states,
-            is_causal=True,
-        )
+        # Prefill (no cache, q_len == kv_len): is_causal=True is exactly the
+        # causal mask (top-left == bottom-right alignment when shapes match).
+        # Incremental KV-cache steps (q_len < kv_len): is_causal=True would be
+        # TOP-LEFT aligned in SDPA, truncating each incremental query to only
+        # the first cached key (Sub-Prompt 42 probe finding), so we build the
+        # bottom-right aligned causal mask explicitly: query i attends to keys
+        # 0..past_len+i.
+        if past_key_value is not None:
+            kv_len = key_states.shape[2]
+            key_pos = torch.arange(kv_len, device=query_states.device)
+            query_pos = torch.arange(
+                kv_len - q_len, kv_len, device=query_states.device
+            ).unsqueeze(1)
+            causal_mask = key_pos.unsqueeze(0) <= query_pos  # [q_len, kv_len]
+            attn_output = F.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=causal_mask,
+            )
+        else:
+            attn_output = F.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                is_causal=True,
+            )
 
         attn_output = attn_output.transpose(1, 2).contiguous().view(bsz, q_len, -1)
         return self.o_proj(attn_output), next_kv_cache
@@ -745,13 +798,29 @@ class CopperForCausalLM(nn.Module):
         past_key_values: list[tuple[torch.Tensor]] | None = None,
         use_cache: bool = False,
         return_mtp: bool = False,
+        prev_token_ids: torch.LongTensor | None = None,
     ) -> dict[str, Any]:
-        """Forward pass through the model."""
+        """Forward pass through the model.
+
+        Args:
+            input_ids: Token IDs of shape [B, S].
+            labels: Optional labels for causal LM loss.
+            past_key_values: Optional KV cache from previous steps.
+            use_cache: Whether to return the updated KV cache.
+            return_mtp: Whether to also compute MTP head logits.
+            prev_token_ids: Optional [B, K] tensor of the K tokens IMMEDIATELY
+                PRECEDING ``input_ids`` (e.g. ``generated[:, -3:-1]`` when
+                feeding ``generated[:, -1:]``). Only consumed by the coPPeR-2B
+                n-gram table so incremental KV-cached decoding hashes the true
+                causal context instead of zero padding.
+        """
         hidden_states = self.embed_tokens(input_ids)
 
         # coPPeR-2B: Add n-gram table contribution if enabled
         if self.ngram_table is not None:
-            ngram_contribution = self.ngram_table(input_ids)
+            ngram_contribution = self.ngram_table(
+                input_ids, prev_token_ids=prev_token_ids
+            )
             hidden_states = hidden_states + ngram_contribution
 
         # Pass through decoder layers - causality handled entirely by
@@ -878,6 +947,9 @@ class CopperForCausalLM(nn.Module):
                     input_ids=last_token,
                     past_key_values=past_key_values,
                     use_cache=True,
+                    # Causal n-gram history: the 2 tokens immediately before
+                    # the token being fed (Sub-Prompt 42).
+                    prev_token_ids=generated[:, -3:-1],
                 )
                 logits = out["logits"][:, -1, :]
                 past_key_values = out["past_key_values"]
@@ -963,9 +1035,18 @@ class CopperForCausalLM(nn.Module):
             draft_feats = self.mtp_head(h_last, self.embed_tokens(a))
             b = logits_fn(draft_feats)[:, -1, :].argmax(dim=-1, keepdim=True)
 
-            # Feed `a` through the KV cache (bit-identical to generate()'s step)
+            # Feed `a` through the KV cache (bit-identical to generate()'s
+            # step), preserving the true causal n-gram history. `generated`
+            # does NOT yet contain `a`, so its last 2 tokens are exactly the
+            # history preceding `a`.
+            prev_ids = generated[:, -2:]
             generated = torch.cat([generated, a], dim=1)
-            step_out = self(input_ids=a, past_key_values=past, use_cache=True)
+            step_out = self(
+                input_ids=a,
+                past_key_values=past,
+                use_cache=True,
+                prev_token_ids=prev_ids,
+            )
             past = step_out["past_key_values"]
             h_last = step_out["hidden_states"][:, -1:, :]
             next_logits = _suppress(step_out["logits"][:, -1, :])
@@ -977,8 +1058,15 @@ class CopperForCausalLM(nn.Module):
             # Step 3: verify draft `b` against the main head after seeing `a`
             v = next_logits.argmax(dim=-1, keepdim=True)
             if (v == b).all() and n_new < max_new_tokens:
+                # `generated` ends with `a`; its last 2 tokens precede `b`.
+                prev_ids = generated[:, -2:]
                 generated = torch.cat([generated, b], dim=1)
-                step_out = self(input_ids=b, past_key_values=past, use_cache=True)
+                step_out = self(
+                    input_ids=b,
+                    past_key_values=past,
+                    use_cache=True,
+                    prev_token_ids=prev_ids,
+                )
                 past = step_out["past_key_values"]
                 h_last = step_out["hidden_states"][:, -1:, :]
                 next_logits = _suppress(step_out["logits"][:, -1, :])

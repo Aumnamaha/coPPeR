@@ -668,3 +668,110 @@ class TestStopTokensAndRepetitionPenalty:
         assert isinstance(out2, str)
         assert "<|unk|>" not in out2
         assert not out2.endswith("\n")
+
+
+class TestPrevTokenIdsThreading:
+    """Sub-Prompt 42: the KV-cache loop must thread prev_token_ids history."""
+
+    def test_run_pytorch_inference_passes_prev_token_ids(self, monkeypatch):
+        """Incremental decode steps carry the 2 tokens before the fed token."""
+        import torch
+
+        import app.inference_server as srv_module
+
+        class RecordingModel:
+            """Mock causal LM that records every forward call's kwargs."""
+
+            def __init__(self):
+                self.config = type("Cfg", (), {"mtp_steps": 0})()
+                self.calls = []
+                base = torch.full((32,), -1.0)
+                base[30] = 25.0  # constant winner; never a stop/banned token
+                self._base = base
+
+            def forward(
+                self,
+                input_ids,
+                use_cache=True,
+                past_key_values=None,
+                prev_token_ids=None,
+            ):
+                self.calls.append(
+                    {
+                        "seq_len": input_ids.shape[1],
+                        "prev": (
+                            None if prev_token_ids is None else prev_token_ids.tolist()
+                        ),
+                    }
+                )
+                return {
+                    "logits": self._base.clone().unsqueeze(0).unsqueeze(0).float(),
+                    # Prefill must return a truthy cache so the loop takes
+                    # the incremental branch on subsequent steps.
+                    "past_key_values": (
+                        past_key_values if past_key_values is not None else [("k", "v")]
+                    ),
+                }
+
+            def parameters(self):
+                # _run_pytorch_inference probes next(model.parameters()).device
+                return iter([torch.nn.Parameter(torch.zeros(1))])
+
+            __call__ = forward
+
+        mock_tokenizer = type(
+            "MockTokenizer",
+            (),
+            {
+                "token_to_id": lambda self, t: 0,
+                "eos_token_id": 2,
+                "encode": lambda self, s, **kw: [1, 2, 3],
+                "decode": lambda self, ids: "test",
+            },
+        )()
+        model = RecordingModel()
+
+        monkeypatch.setattr(srv_module, "_tokenizer", mock_tokenizer)
+        monkeypatch.setattr(srv_module, "_model", model)
+
+        out = srv_module._run_pytorch_inference(
+            [{"role": "user", "content": "hello"}],
+            max_new_tokens=4,
+            repetition_penalty=1.15,
+        )
+        assert isinstance(out, str)
+        # 1 prefill over [1, 2, 3] + 3 incremental single-token steps
+        assert len(model.calls) == 4
+        assert model.calls[0]["seq_len"] == 3
+        assert model.calls[0]["prev"] is None
+        # Each incremental step feeds the previously generated token (30) and
+        # carries the 2 tokens immediately before it as prev_token_ids:
+        # after prefill generated=[1,2,3,30] -> prev=[2,3]; then [3,30]; [30,30].
+        expected_history = [[2, 3], [3, 30], [30, 30]]
+        for call, expected in zip(model.calls[1:], expected_history):
+            assert call["seq_len"] == 1
+            assert call["prev"] == [expected]
+
+    def test_decode_penalized_without_prev_support_still_works(self):
+        """MockModel doubles lacking prev_token_ids keep working unchanged."""
+        import torch
+
+        from app.inference_server import (
+            _decode_tokens_penalized,
+            _model_supports_prev_token_ids,
+        )
+
+        base = torch.full((32,), -1.0)
+        base[30] = 25.0
+        model = _StaticLogitsModel(base)
+        assert not _model_supports_prev_token_ids(model)
+        out = list(
+            _decode_tokens_penalized(
+                model,
+                torch.tensor([[10, 11]], dtype=torch.long),
+                max_new_tokens=2,
+                repetition_penalty=1.0,
+                stop_token_ids=[1, 3],
+            )
+        )
+        assert out == [30, 30]

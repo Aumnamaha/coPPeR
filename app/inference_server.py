@@ -134,6 +134,28 @@ def _resolve_unk_token_id(tokenizer: Any) -> int | None:
     return None
 
 
+def _model_supports_prev_token_ids(model: Any) -> bool:
+    """True if the model's forward/__call__ accepts a ``prev_token_ids`` kwarg.
+
+    Lets the KV-cache decoding loop preserve causal n-gram history
+    (Sub-Prompt 42) on models that support it while keeping existing
+    MockModel test doubles -- whose signatures lack the kwarg -- working
+    unchanged.
+    """
+    import inspect
+
+    target = getattr(model, "forward", None)
+    if target is None:
+        target = model
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if "prev_token_ids" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _decode_tokens_penalized(
     model: Any,
     input_ids: Any,
@@ -163,6 +185,7 @@ def _decode_tokens_penalized(
     generated = input_ids.clone()
     past_key_values = None
     n_new = 0
+    supports_prev = _model_supports_prev_token_ids(model)
 
     while n_new < max_new_tokens:
         with torch.no_grad():
@@ -171,10 +194,18 @@ def _decode_tokens_penalized(
                 logits = out["logits"][:, -1, :]
                 past_key_values = out["past_key_values"]
             else:
+                # Causal n-gram history (Sub-Prompt 42): the 2 tokens
+                # immediately before the token being fed, so the n-gram table
+                # hashes the true context instead of zero padding. Only passed
+                # when the model supports it (MockModel doubles are unaffected).
+                step_kwargs: dict[str, Any] = {}
+                if supports_prev:
+                    step_kwargs["prev_token_ids"] = generated[:, -3:-1]
                 out = model(
                     input_ids=generated[:, -1:],
                     past_key_values=past_key_values,
                     use_cache=True,
+                    **step_kwargs,
                 )
                 logits = out["logits"][:, -1, :]
                 past_key_values = out["past_key_values"]

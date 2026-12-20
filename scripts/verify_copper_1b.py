@@ -640,7 +640,15 @@ def find_checkpoint_dir() -> Path:
 
 
 def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
-    """Live PyTorch inference probe on the real 1B checkpoint."""
+    """Live PyTorch inference probe on the real 1B checkpoint.
+
+    Incremental KV-cache decoding goes through the shared
+    ``_decode_tokens_penalized`` loop, which (Sub-Prompt 42) passes
+    ``prev_token_ids`` (the last 2 tokens before the token being fed, i.e.
+    ``full_ids[:, -3:-1]`` at the call feeding ``full_ids[:, -1:]``) into the
+    model on every step when the model supports it, so the coPPeR-2B n-gram
+    table hashes the true causal context instead of zero padding.
+    """
     if skip_cuda:
         return {
             "skipped": True,
@@ -654,7 +662,8 @@ def run_cuda_probes(skip_cuda: bool) -> dict[str, Any]:
     from tokenizer_wrapper import CopperTokenizer
 
     # Shared ChatML formatting / stop-token / repetition-penalty helpers
-    # (Sub-Prompt 41) from the inference server.
+    # (Sub-Prompt 41) from the inference server; _decode_tokens_penalized also
+    # threads prev_token_ids n-gram history on every KV-cache step (SP-42).
     _root_str = str(ROOT)
     if _root_str not in sys.path:
         sys.path.insert(0, _root_str)

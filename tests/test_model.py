@@ -932,3 +932,102 @@ class TestGradientCheckpointingAPI:
             assert torch.allclose(
                 ref_grads[name], ckpt_grads[name], atol=1e-5
             ), f"gradient mismatch for {name}"
+
+
+# ---------------------------------------------------------------------------
+# Sub-Prompt 42: KV-cached decoding must preserve causal n-gram history
+# ---------------------------------------------------------------------------
+
+
+class TestKVCacheNGramHistory:
+    """prev_token_ids must make incremental decoding match full forwards.
+
+    NGramEmbeddingTable zero-pads to the left when it only sees the single
+    new token of an incremental KV-cache step; without ``prev_token_ids``
+    every decode step after prefill would hash (0, 0, x_t) instead of the
+    true context. These tests assert that passing prev_token_ids on a tiny
+    coPPeR-2B model (nonzero n-gram weights + filled projection gate) yields
+    logits and generated token IDs identical to uncached full-sequence
+    decoding.
+    """
+
+    def test_ngram_table_prev_token_ids_matches_full_sequence(self) -> None:
+        """Table lookups with history match the full uncached sequence."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(11)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        # Zero-init gate would zero the whole output; fill it so lookups matter.
+        model.ngram_table.gate.data.fill_(0.5)
+
+        full = torch.randint(1, 1000, (1, 8))
+        with torch.no_grad():
+            out_full = model.ngram_table(full)
+            # Incremental step: feed only token 3 with its 2 true predecessors.
+            out_step = model.ngram_table(full[:, 3:4], prev_token_ids=full[:, 1:3])
+        assert torch.allclose(out_full[:, 3:4], out_step, atol=1e-6)
+
+    def test_incremental_decode_logits_match_uncached(self) -> None:
+        """Per-step KV-cached logits match the full uncached forward (atol 1e-5)."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(12)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        model.ngram_table.gate.data.fill_(0.5)
+
+        ids = torch.randint(1, 1000, (1, 5))
+        max_steps = 6
+        with torch.no_grad():
+            cached = ids.clone()
+            out = model(input_ids=cached, use_cache=True)
+            past = out["past_key_values"]
+            max_diff = 0.0
+            for _ in range(max_steps - 1):
+                # Greedy token from the current position, then append it
+                nxt = out["logits"][:, -1, :].argmax(dim=-1, keepdim=True)
+                # Incremental KV-cached step feeding `nxt` with the 2 tokens
+                # immediately before it as prev_token_ids history
+                step_out = model(
+                    input_ids=nxt,
+                    past_key_values=past,
+                    use_cache=True,
+                    prev_token_ids=cached[:, -2:],
+                )
+                past = step_out["past_key_values"]
+                # Full uncached reference forward over prompt + new tokens
+                ref_logits = model(input_ids=torch.cat([cached, nxt], dim=1))["logits"][
+                    :, -1, :
+                ]
+                diff = (ref_logits - step_out["logits"][:, -1, :]).abs().max().item()
+                max_diff = max(max_diff, diff)
+                cached = torch.cat([cached, nxt], dim=1)
+                out = step_out
+        assert max_diff <= 1e-5
+
+    def test_generate_matches_uncached_token_ids(self) -> None:
+        """KV-cached generate() emits identical tokens to uncached greedy decoding."""
+        _add_src_to_path()
+        from src.model import CopperForCausalLM
+
+        torch.manual_seed(13)
+        model = CopperForCausalLM(_tiny_2b_config())
+        model.eval()
+        model.ngram_table.gate.data.fill_(0.5)
+
+        ids = torch.randint(1, 999, (1, 5))
+        # Reference: greedy decoding via full uncached forwards each step
+        ref = ids.clone()
+        with torch.no_grad():
+            for _ in range(6):
+                logits = model(input_ids=ref)["logits"][:, -1, :]
+                nxt = logits.argmax(dim=-1, keepdim=True)
+                ref = torch.cat([ref, nxt], dim=1)
+        cached_out = model.generate(ids, max_new_tokens=6, eos_token_id=999)
+        assert torch.equal(cached_out, ref)
+        # The MTP self-speculative path must also stay identical.
+        mtp_out = model.generate_with_mtp(ids, max_new_tokens=6, eos_token_id=999)
+        assert torch.equal(mtp_out, ref)
