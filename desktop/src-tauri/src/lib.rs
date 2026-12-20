@@ -79,6 +79,17 @@ pub struct BackendStatus {
     pub engine_installed: bool,
     /// Clean public-setup guidance (zero internal dev paths) when offline.
     pub guidance: String,
+    /// Document Protocol server (Python FastAPI) answering on :8000.
+    pub protocol_online: bool,
+    /// OpenAI-compatible LLM chat runtime answering `/v1/models` on :8001
+    /// (dedicated GGUF engine) or :8000 (standalone GGUF mode).
+    pub llm_online: bool,
+    /// Port serving the LLM chat runtime, when `llm_online`.
+    pub llm_port: Option<u16>,
+    /// `true` when no GGUF chat engine (llama-server / llama_cpp.server)
+    /// exists on this machine — the UI offers the 1-click chat engine
+    /// installer instead of pretending LLM chat is ready.
+    pub needs_llm_engine: bool,
 }
 
 async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
@@ -86,6 +97,17 @@ async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
     client.get(&url).send().await.ok()?;
     // Any HTTP answer means the uvicorn server is up.
     Some(())
+}
+
+/// `true` when an OpenAI-compatible `/v1/models` endpoint answers 200 on
+/// the port: a real LLM chat runtime (llama-server, llama_cpp.server, …).
+async fn probe_llm(client: &reqwest::Client, port: u16) -> bool {
+    client
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -98,44 +120,68 @@ async fn get_backend_status(state: tauri::State<'_, AppState>) -> Result<Backend
         let conn = state.db.lock().ok();
         backend_runtime::engine_availability(conn.as_deref())
     };
-    if probe_port(&client, 8000).await.is_some() {
-        return Ok(BackendStatus {
-            online: true,
-            port: 8000,
-            base_url: "http://127.0.0.1:8000".to_string(),
-            detail: "Local coPPeR backend is online on :8000.".to_string(),
-            engine_installed: true,
-            guidance: String::new(),
-        });
-    }
-    if probe_port(&client, 8001).await.is_some() {
-        return Ok(BackendStatus {
-            online: true,
-            port: 8001,
-            base_url: "http://127.0.0.1:8001".to_string(),
-            detail: "Local coPPeR inference server is online on :8001.".to_string(),
-            engine_installed: true,
-            guidance: String::new(),
-        });
-    }
-    let (detail, guidance) = if engine.any {
-        (
-            "No local coPPeR backend detected on :8000 or :8001; using the Rust deterministic fallback.".to_string(),
-            "A local inference engine was found but is not running. Start it, or auto-install the standalone GGUF engine.".to_string(),
-        )
+    // Document Protocol role: ANY HTTP answer on :8000 (the protocol app
+    // exposes no /health route).
+    let protocol_online = probe_port(&client, 8000).await.is_some();
+    // LLM chat role: an OpenAI-compatible /v1/models on :8001 (dedicated
+    // GGUF engine beside the protocol server) or :8000 (standalone).
+    let llm_port = if probe_llm(&client, 8001).await {
+        Some(8001)
+    } else if probe_llm(&client, 8000).await {
+        Some(8000)
     } else {
-        (
-            "No local coPPeR backend or inference engine is installed on this PC.".to_string(),
-            "No inference engine found. Auto-install the local llama-server GGUF engine, or select an existing llama-server / Python executable.".to_string(),
-        )
+        None
+    };
+    let llm_online = llm_port.is_some();
+    let online = protocol_online || llm_online;
+    let (detail, guidance) = match (protocol_online, llm_online) {
+        (true, true) => (
+            format!(
+                "coPPeR chat + Document Protocol online (chat engine on :{}, protocol on :8000).",
+                llm_port.unwrap_or(8000)
+            ),
+            String::new(),
+        ),
+        (true, false) => (
+            "Document Protocol server (:8000) is online, but the GGUF chat engine is not started/installed yet."
+                .to_string(),
+            if engine.needs_llm_engine {
+                "Install the coPPeR chat engine (llama-server) to enable live model-generated answers."
+                    .to_string()
+            } else {
+                "A chat engine is installed but not running. Click 'Start Local Backend' to launch it on :8001."
+                    .to_string()
+            },
+        ),
+        (false, true) => (
+            format!("coPPeR chat engine online on :{}.", llm_port.unwrap_or(8000)),
+            String::new(),
+        ),
+        (false, false) => {
+            if engine.any {
+                (
+                    "No local coPPeR backend detected on :8000 or :8001; using the Rust deterministic fallback.".to_string(),
+                    "A local inference engine was found but is not running. Start it, or auto-install the standalone GGUF engine.".to_string(),
+                )
+            } else {
+                (
+                    "No local coPPeR backend or inference engine is installed on this PC.".to_string(),
+                    "No inference engine found. Auto-install the local llama-server GGUF engine, or select an existing llama-server / Python executable.".to_string(),
+                )
+            }
+        }
     };
     Ok(BackendStatus {
-        online: false,
-        port: 8000,
-        base_url: "http://127.0.0.1:8000".to_string(),
+        online,
+        port: llm_port.unwrap_or(8000),
+        base_url: format!("http://127.0.0.1:{}", llm_port.unwrap_or(8000)),
         detail,
         engine_installed: engine.any,
         guidance,
+        protocol_online,
+        llm_online,
+        llm_port,
+        needs_llm_engine: engine.needs_llm_engine,
     })
 }
 

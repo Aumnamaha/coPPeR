@@ -180,6 +180,10 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
         engine_installed: false,
         guidance:
           "Browser preview: no inference engine. In the installed app you can auto-install the local llama-server engine or select an existing executable.",
+        protocol_online: false,
+        llm_online: false,
+        llm_port: null,
+        needs_llm_engine: true,
       } satisfies BackendStatus);
     case "list_documents":
       return answer([] as UploadedDocument[]);

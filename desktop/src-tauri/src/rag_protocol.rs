@@ -687,11 +687,12 @@ pub async fn backend_apply_edit(
 
 /// Dual-protocol inference client.
 ///
-/// When `:8000` is online it first tries the native coPPeR `/chat` endpoint
-/// (then `/generate`), and if the port is served by `llama-server` or any
-/// other OpenAI-compatible runtime it seamlessly falls back to
-/// `POST /v1/chat/completions` with the grounded RAG document context, so
-/// public users get full model-generated answers out of the box.
+/// Probe order for a live chat runtime: the OpenAI-compatible
+/// `/v1/chat/completions` endpoint first (llama-server / llama_cpp.server
+/// on :8001, or standalone GGUF mode on :8000), then the native coPPeR
+/// `/chat` and `/generate` routes. The grounded RAG document context is
+/// sent with every request, so public users get full model-generated
+/// answers out of the box.
 pub async fn backend_chat(
     client: &reqwest::Client,
     base_url: &str,
@@ -700,61 +701,74 @@ pub async fn backend_chat(
     user_prompt: &str,
 ) -> Result<String, String> {
     let base = base_url.trim_end_matches('/');
+    let messages = serde_json::json!([
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt}
+    ]);
 
-    // Protocol 1: native coPPeR `/chat` (OpenAI-style messages payload).
+    // Protocol 1: OpenAI-compatible `/v1/chat/completions` (llama-server,
+    // llama_cpp.server, LM Studio, Ollama, vLLM, any public runtime).
+    let openai_body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": 512,
+        "stream": false
+    });
+    if let Ok(text) =
+        post_chat_completions(client, &format!("{base}/v1/chat/completions"), &openai_body).await
+    {
+        return Ok(text);
+    }
+
+    // Protocol 2: native coPPeR `/chat` (OpenAI-style messages payload).
     let native_body = serde_json::json!({
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
+        "messages": messages,
         "temperature": 0.2,
         "max_tokens": 512
     });
     if let Ok(text) = post_native_chat(client, &format!("{base}/chat"), &native_body).await {
         return Ok(text);
     }
-    // Protocol 1b: native coPPeR `/generate` (prompt-style payload).
+    // Protocol 2b: native coPPeR `/generate` (prompt-style payload).
     let generate_body = serde_json::json!({
         "model": model,
         "prompt": format!("{system_prompt}\n\n{user_prompt}"),
         "temperature": 0.2,
         "max_tokens": 512
     });
-    if let Ok(text) = post_native_chat(client, &format!("{base}/generate"), &generate_body).await {
-        return Ok(text);
-    }
+    post_native_chat(client, &format!("{base}/generate"), &generate_body)
+        .await
+        .map_err(|e| format!("no chat endpoint answered on {base}: {e}"))
+}
 
-    // Protocol 2: OpenAI-compatible `/v1/chat/completions` (llama-server,
-    // LM Studio, Ollama, vLLM, any public inference runtime).
-    let openai_body = serde_json::json!({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 512,
-        "stream": false
-    });
+/// POSTs an OpenAI-compatible chat-completion request and extracts the
+/// answer text; `Err` on any transport/HTTP/shape failure so the caller
+/// can fall through to the native coPPeR routes.
+async fn post_chat_completions(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<String, String> {
     let resp = client
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&openai_body)
+        .post(url)
+        .json(body)
         .send()
         .await
-        .map_err(|e| format!("backend chat request failed: {e}"))?;
+        .map_err(|e| format!("chat completions request failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("backend chat returned {}", resp.status()));
+        return Err(format!("chat completions returned {}", resp.status()));
     }
     let json: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("backend chat parse error: {e}"))?;
+        .map_err(|e| format!("chat completions parse error: {e}"))?;
     json.pointer("/choices/0/message/content")
         .or_else(|| json.pointer("/content"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| "backend chat response missing content".to_string())
+        .ok_or_else(|| "chat completions response missing content".to_string())
 }
 
 /// POSTs to a native coPPeR endpoint (`/chat` or `/generate`) and extracts
@@ -838,6 +852,27 @@ async fn detect_backend(client: &reqwest::Client) -> Option<String> {
     for port in [8000u16, 8001] {
         let url = format!("http://127.0.0.1:{port}/");
         if client.get(&url).send().await.is_ok() {
+            return Some(format!("http://127.0.0.1:{port}"));
+        }
+    }
+    None
+}
+
+/// Discovers the LLM chat runtime base URL. Only ports serving an
+/// OpenAI-compatible `/v1/models` endpoint are accepted, so the Document
+/// Protocol server on :8000 is never mistaken for a chat engine. :8001
+/// (dedicated GGUF engine beside the protocol server) is preferred, then
+/// :8000 (standalone GGUF mode on public user machines).
+async fn detect_llm_backend(client: &reqwest::Client) -> Option<String> {
+    for port in [8001u16, 8000] {
+        let url = format!("http://127.0.0.1:{port}/v1/models");
+        if client
+            .get(&url)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
             return Some(format!("http://127.0.0.1:{port}"));
         }
     }
@@ -1016,7 +1051,11 @@ pub async fn chat_and_prepare_edit(
         .map(|s| format!("[{}] {}", s.file_name, s.text))
         .collect::<Vec<_>>()
         .join("\n\n");
-    match detect_backend(&client).await {
+    // The Document Protocol server role (:8000 answers at all) drives the
+    // accurate offline guidance; the LLM chat role requires an
+    // OpenAI-compatible runtime on :8001 or :8000.
+    let protocol_online = detect_backend(&client).await.is_some();
+    match detect_llm_backend(&client).await {
         Some(base) => {
             let system_prompt = format!(
                 "You are coPPeR, a grounded document assistant. Answer strictly from the provided context. If the answer is not present, say NOT_FOUND. Context:\n{context}"
@@ -1024,13 +1063,13 @@ pub async fn chat_and_prepare_edit(
             match backend_chat(&client, &base, &model_name, &system_prompt, &message).await {
                 Ok(text) => answer = text,
                 Err(_) => {
-                    answer = extractive_answer(&snippets, proposed_edit.is_some());
+                    answer = extractive_answer(&snippets, proposed_edit.is_some(), protocol_online);
                     model_used = format!("{model_name} (extractive fallback)");
                 }
             }
         }
         None => {
-            answer = extractive_answer(&snippets, proposed_edit.is_some());
+            answer = extractive_answer(&snippets, proposed_edit.is_some(), protocol_online);
             model_used = format!("{model_name} (extractive fallback)");
         }
     }
@@ -1051,7 +1090,11 @@ fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
-fn extractive_answer(snippets: &[RetrievedSnippet], has_edit: bool) -> String {
+fn extractive_answer(
+    snippets: &[RetrievedSnippet],
+    has_edit: bool,
+    protocol_online: bool,
+) -> String {
     let mut out = String::new();
     if snippets.is_empty() {
         out.push_str("No indexed document chunks match this query yet. ");
@@ -1071,6 +1114,10 @@ fn extractive_answer(snippets: &[RetrievedSnippet], has_edit: bool) -> String {
     }
     if has_edit {
         out.push_str("\n\nAn edit directive was detected: a diff proposal is attached below for Scan -> Confirm -> Apply.");
+    } else if protocol_online {
+        // :8000 IS online (Document Protocol server) — never claim the
+        // backend is offline; explain the missing chat engine accurately.
+        out.push_str("\n\nDocument Protocol server (:8000) is online, but the GGUF chat engine (llama-server) is not started/installed yet. Click 'Install & Start Chat Engine' in the top bar to enable live coPPeR-1B generation.");
     } else {
         out.push_str("\n\nThe live coPPeR backend is offline, so this is an extractive answer from indexed chunks. Start the local coPPeR backend for full model-generated answers.");
     }

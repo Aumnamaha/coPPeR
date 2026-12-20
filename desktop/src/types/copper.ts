@@ -107,6 +107,14 @@ export interface DownloadProgress {
 export interface BackendStatus {
   online: boolean;
   port: number;
+  /** Document Protocol server (Python FastAPI) answering on :8000. */
+  protocol_online: boolean;
+  /** OpenAI-compatible LLM chat runtime answering on :8001 or :8000. */
+  llm_online: boolean;
+  /** Port serving the LLM chat runtime, when llm_online. */
+  llm_port: number | null;
+  /** True when no GGUF chat engine exists on this machine (1-click install). */
+  needs_llm_engine: boolean;
   base_url: string;
   detail: string;
   /** True when a local inference engine exists (llama-server or Python env). */

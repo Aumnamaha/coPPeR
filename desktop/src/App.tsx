@@ -477,19 +477,33 @@ export default function App() {
           {backend && (
             <span
               className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
-                backend.online
+                backend.llm_online
                   ? "bg-emerald-900/40 text-emerald-300"
-                  : "bg-neutral-800 text-neutral-400"
+                  : backend.protocol_online
+                    ? "bg-amber-900/40 text-amber-300"
+                    : "bg-neutral-800 text-neutral-400"
               }`}
               title={backend.detail}
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${backend.online ? "bg-emerald-400" : "bg-neutral-500"}`}
+                className={`h-1.5 w-1.5 rounded-full ${
+                  backend.llm_online
+                    ? "bg-emerald-400"
+                    : backend.protocol_online
+                      ? "bg-amber-400"
+                      : "bg-neutral-500"
+                }`}
               />
-              coPPeR backend :{backend.port} {backend.online ? "online" : "offline"}
+              {backend.llm_online
+                ? backend.protocol_online
+                  ? "coPPeR Chat + Protocol Online"
+                  : `coPPeR Chat Engine Online :${backend.llm_port ?? backend.port}`
+                : backend.protocol_online
+                  ? "Protocol :8000 Online · Install Chat Engine"
+                  : `coPPeR backend :${backend.port} offline`}
             </span>
           )}
-          {backend && !backend.online && (
+          {backend && !backend.llm_online && (
             <button
               type="button"
               disabled={startingBackend}
@@ -544,6 +558,47 @@ export default function App() {
           >
             {configuringEngine ? "Configuring…" : "Select Engine / Python..."}
           </button>
+        </div>
+      )}
+
+      {backend && backend.protocol_online && !backend.llm_online && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-4 py-2 text-xs">
+          <span className="text-neutral-300">
+            {backend.guidance ||
+              "Document Protocol server (:8000) is online, but the GGUF chat engine (llama-server) is not started/installed yet."}
+          </span>
+          {backend.needs_llm_engine ? (
+            <>
+              <button
+                type="button"
+                disabled={installingEngine || configuringEngine}
+                onClick={() => void autoInstallEngine()}
+                className="rounded-full bg-copper-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-copper-500 disabled:opacity-50"
+                title="Download the official llama.cpp release and start the coPPeR GGUF chat engine"
+              >
+                {installingEngine ? "Installing engine…" : "Install & Start Chat Engine"}
+              </button>
+              <button
+                type="button"
+                disabled={installingEngine || configuringEngine}
+                onClick={() => void selectEngineExecutable()}
+                className="rounded-full border border-neutral-600 px-3 py-1 text-[11px] font-semibold text-neutral-200 transition hover:border-copper-500 disabled:opacity-50"
+                title="Choose an existing llama-server or Python executable"
+              >
+                {configuringEngine ? "Configuring…" : "Select Engine / Python..."}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={startingBackend}
+              onClick={startBackend}
+              className="rounded-full bg-copper-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-copper-500 disabled:opacity-50"
+              title="Start the installed GGUF chat engine on :8001 beside the protocol server"
+            >
+              {startingBackend ? "Starting…" : "Start Chat Engine"}
+            </button>
+          )}
         </div>
       )}
 

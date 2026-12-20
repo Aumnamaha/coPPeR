@@ -325,59 +325,147 @@ pub fn set_configured_backend_executable(conn: &Connection, path: &Path) -> rusq
 /* Backend status + startup orchestration                              */
 /* ------------------------------------------------------------------ */
 
-/// Structured outcome of a backend start attempt (Mode A or Mode B).
+/// Structured outcome of a backend start attempt (dual-port / dual-role
+/// architecture: Document Protocol server on :8000 + LLM chat engine on
+/// :8001, or the chat engine alone on :8000 for public standalone use).
 #[derive(Debug, Clone, Serialize)]
-pub struct BackendStartOutcome {
-    /// `llama_server` (Mode A) or `python_backend` (Mode B).
+pub struct BackendStartReport {
+    /// `llama_server`, `llama_cpp_server`, `python_backend` or `none`.
     pub mode: String,
-    /// Human-readable record of the exact command that was spawned.
+    /// Document Protocol server state: `started`, `already_online`,
+    /// `unavailable`.
+    pub protocol: String,
+    /// LLM chat engine state: `started`, `already_online`, `not_installed`
+    /// (no GGUF engine on disk) or `model_missing` (no active .gguf model).
+    pub llm: String,
+    /// `true` when no GGUF chat engine (llama-server / llama_cpp.server)
+    /// exists on this machine — the UI offers a 1-click installer instead
+    /// of pretending LLM chat is ready.
+    pub needs_llm_engine: bool,
+    /// Human-readable record of the exact command(s) that were spawned.
     pub command: String,
     pub detail: String,
 }
 
-/// Whether a local inference engine is available on this machine (Mode A or
-/// a Python FastAPI environment). Drives the public-setup UI banner.
+/// Whether a local inference engine is available on this machine. Drives
+/// the public-setup UI banner and the `needs_llm_engine` flag.
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineAvailability {
     pub llama_server: Option<String>,
+    /// Python interpreter that can `import llama_cpp.server` (the
+    /// zero-download chat-engine fallback on :8001).
+    pub llama_cpp_server: Option<String>,
     pub python_backend: Option<String>,
     pub any: bool,
+    /// `true` when neither `llama-server` nor `llama_cpp.server` exists.
+    pub needs_llm_engine: bool,
 }
 
 /// Fast availability probe used by `get_backend_status`: checks the
-/// discovered `llama-server` binary and a Python executable that merely
-/// EXISTS (no dependency import probe — that is reserved for start time).
+/// discovered `llama-server` binary, a `llama_cpp.server`-capable Python,
+/// and any Python executable that merely EXISTS (the full torch/uvicorn
+/// dependency probe is reserved for start time).
 pub fn engine_availability(conn: Option<&Connection>) -> EngineAvailability {
     let llama = detect_llama_server(conn).map(|p| p.display().to_string());
-    let python = {
-        // Cheap check: only verify the interpreter file exists.
-        let repo = detect_repo_root();
-        candidate_pythons(repo.as_deref())
-            .into_iter()
-            .find(|p| p.is_file())
-            .map(|p| p.display().to_string())
-    };
+    let repo = detect_repo_root();
+    let existing_python = candidate_pythons(repo.as_deref())
+        .into_iter()
+        .find(|p| p.is_file());
+    let llama_cpp = existing_python
+        .as_deref()
+        .filter(|p| python_has_llama_cpp(p))
+        .map(|p| p.display().to_string());
+    let python = existing_python.map(|p| p.display().to_string());
     EngineAvailability {
-        any: llama.is_some() || python.is_some(),
+        needs_llm_engine: llama.is_none() && llama_cpp.is_none(),
+        any: llama.is_some() || llama_cpp.is_some() || python.is_some(),
         llama_server: llama,
+        llama_cpp_server: llama_cpp,
         python_backend: python,
     }
 }
 
-/// Spawns the llama-server engine for a coPPeR GGUF model and polls
-/// `http://127.0.0.1:8000/health` (falling back to `/v1/models`) until it
-/// answers. Returns the spawn record.
+/* ------------------------------------------------------------------ */
+/* Port-role probes (protocol vs LLM chat runtime)                     */
+/* ------------------------------------------------------------------ */
+
+/// Port of the Document Protocol server (Python FastAPI).
+pub const PROTOCOL_PORT: u16 = 8000;
+/// Port of the dedicated GGUF LLM chat engine beside the protocol server.
+pub const LLM_PORT: u16 = 8001;
+
+fn probe_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(1200))
+        .build()
+        .unwrap_or_default()
+}
+
+/// `true` when ANY HTTP answer arrives on the port (even 404): a server is
+/// listening. Used for the Document Protocol role on :8000, whose app has
+/// no `/health` route.
+pub fn port_responds(port: u16) -> bool {
+    probe_client()
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .is_ok()
+}
+
+/// `true` when an OpenAI-compatible `/v1/models` endpoint answers 200 on
+/// the port: a real LLM chat runtime (llama-server, llama_cpp.server, …).
+pub fn llm_runtime_responds(port: u16) -> bool {
+    probe_client()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// Port currently serving an OpenAI-compatible chat runtime: :8001 first
+/// (dedicated GGUF engine beside the protocol server), then :8000
+/// (standalone GGUF mode on public user machines).
+pub fn detect_llm_port() -> Option<u16> {
+    [LLM_PORT, PROTOCOL_PORT]
+        .into_iter()
+        .find(|&port| llm_runtime_responds(port))
+}
+
+/// LLM engine port for a fresh start: :8001 when the Document Protocol
+/// server occupies :8000, otherwise :8000 (standalone).
+pub fn llm_port_for(protocol_on_8000: bool) -> u16 {
+    if protocol_on_8000 {
+        LLM_PORT
+    } else {
+        PROTOCOL_PORT
+    }
+}
+
+/// `true` when `python` can `import llama_cpp.server` — the automatic
+/// zero-download chat-engine fallback when `llama-server.exe` is missing.
+fn python_has_llama_cpp(python: &Path) -> bool {
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", "import llama_cpp.server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Spawns the llama-server engine for a coPPeR GGUF model on `port`
+/// (:8001 beside the protocol server, or :8000 standalone) and polls
+/// `/health` + `/v1/models` until the runtime answers 200.
 pub fn spawn_llama_server(
     llama_server: &Path,
     model_gguf: &Path,
-) -> Result<BackendStartOutcome, String> {
+    port: u16,
+) -> Result<BackendStartReport, String> {
     let mut cmd = Command::new(llama_server);
     cmd.arg("-m")
         .arg(model_gguf)
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg("8000")
+        .arg(port.to_string())
         .arg("-c")
         .arg("8192")
         .arg("-ngl")
@@ -388,25 +476,74 @@ pub fn spawn_llama_server(
     cmd.spawn()
         .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
     let command = format!(
-        "{} -m {} --host 127.0.0.1 --port 8000 -c 8192 -ngl 99",
+        "{} -m {} --host 127.0.0.1 --port {port} -c 8192 -ngl 99",
         llama_server.display(),
         model_gguf.display()
     );
-    wait_for_ready("http://127.0.0.1:8000")?;
-    Ok(BackendStartOutcome {
+    wait_for_ready(&format!("http://127.0.0.1:{port}"))?;
+    Ok(BackendStartReport {
         mode: "llama_server".to_string(),
+        protocol: String::new(),
+        llm: "started".to_string(),
+        needs_llm_engine: false,
         command,
         detail: format!(
-            "Started standalone llama-server engine serving {} on http://127.0.0.1:8000.",
+            "Started llama-server chat engine serving {} on http://127.0.0.1:{port}.",
+            model_gguf.display()
+        ),
+    })
+}
+
+/// Zero-download fallback: spawns `python -m llama_cpp.server --model <gguf>
+/// --host 127.0.0.1 --port <port> --n_ctx 8192 --n_gpu_layers -1` when
+/// `llama_cpp.server` is importable in the discovered Python environment.
+pub fn spawn_llama_cpp_server(
+    python: &Path,
+    model_gguf: &Path,
+    port: u16,
+) -> Result<BackendStartReport, String> {
+    let mut cmd = Command::new(python);
+    cmd.arg("-m")
+        .arg("llama_cpp.server")
+        .arg("--model")
+        .arg(model_gguf)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--n_ctx")
+        .arg("8192")
+        .arg("--n_gpu_layers")
+        .arg("-1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn llama_cpp.server: {e}"))?;
+    let command = format!(
+        "{} -m llama_cpp.server --model {} --host 127.0.0.1 --port {port} --n_ctx 8192 --n_gpu_layers -1",
+        python.display(),
+        model_gguf.display()
+    );
+    wait_for_ready(&format!("http://127.0.0.1:{port}"))?;
+    Ok(BackendStartReport {
+        mode: "llama_cpp_server".to_string(),
+        protocol: String::new(),
+        llm: "started".to_string(),
+        needs_llm_engine: false,
+        command,
+        detail: format!(
+            "Started llama_cpp.server chat engine serving {} on http://127.0.0.1:{port}.",
             model_gguf.display()
         ),
     })
 }
 
 /// Spawns the local Python FastAPI backend (`python -m uvicorn <app>
-/// --host 127.0.0.1 --port 8000`) from the repository root and polls
-/// `http://127.0.0.1:8000/health` until it answers.
-pub fn spawn_python_backend(backend: &PythonBackend) -> Result<BackendStartOutcome, String> {
+/// --host 127.0.0.1 --port 8000`) from the repository root. The Document
+/// Protocol app exposes no `/health` route, so readiness means ANY HTTP
+/// answer arriving on :8000.
+pub fn spawn_python_backend(backend: &PythonBackend) -> Result<BackendStartReport, String> {
     let mut cmd = Command::new(&backend.python);
     cmd.arg("-m")
         .arg("uvicorn")
@@ -426,15 +563,40 @@ pub fn spawn_python_backend(backend: &PythonBackend) -> Result<BackendStartOutco
         backend.python.display(),
         backend.uvicorn_app
     );
-    wait_for_ready("http://127.0.0.1:8000")?;
-    Ok(BackendStartOutcome {
+    wait_for_port_ready(PROTOCOL_PORT)?;
+    Ok(BackendStartReport {
         mode: "python_backend".to_string(),
+        protocol: "started".to_string(),
+        llm: String::new(),
+        needs_llm_engine: false,
         command,
         detail: format!(
-            "Started local coPPeR Python backend ({}) on http://127.0.0.1:8000.",
+            "Started local coPPeR Document Protocol server ({}) on http://127.0.0.1:8000.",
             backend.uvicorn_app
         ),
     })
+}
+
+/// Polls until ANY HTTP answer arrives on the port (the Document Protocol
+/// app has no `/health` route, so even a 404 means uvicorn is up).
+pub fn wait_for_port_ready(port: u16) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    for _attempt in 0..40 {
+        if client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err(format!(
+        "server process started but nothing answered on http://127.0.0.1:{port} within 20 seconds"
+    ))
 }
 
 /// Polls `http://127.0.0.1:8000/health` then `/v1/models` for up to ~20s
@@ -463,34 +625,125 @@ pub fn wait_for_ready(base_url: &str) -> Result<(), String> {
     ))
 }
 
-/// Orchestrates a local backend start with runtime-only discovery:
-/// Mode A (llama-server + GGUF) first, then Mode B (Python FastAPI);
-/// Mode C returns a clean structured error with zero internal dev paths.
-pub fn start_local_backend_with_state(state: &AppState) -> Result<BackendStartOutcome, String> {
+/// Orchestrates a dual-role local backend start with runtime-only
+/// discovery:
+/// 1. Document Protocol server (Python FastAPI) on :8000 when the coPPeR
+///    repository + Python environment are present and :8000 is free.
+/// 2. GGUF LLM chat engine (`llama-server`, else the `llama_cpp.server`
+///    zero-download fallback) on :8001 when the protocol server occupies
+///    :8000, or standalone on :8000 on public user machines without the
+///    Python repo.
+///
+/// When no chat engine exists on disk the report carries
+/// `needs_llm_engine = true` so the UI offers the 1-click installer instead
+/// of pretending LLM chat is ready. With nothing startable and no chat
+/// engine on disk, Mode C returns a clean structured error with zero
+/// internal dev paths.
+pub fn start_local_backend_with_state(state: &AppState) -> Result<BackendStartReport, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
 
-    // Mode A: standalone GGUF inference engine.
-    if let Some(llama) = detect_llama_server(Some(&conn)) {
-        if let Some(gguf) = active_gguf_model_path(&conn) {
-            drop(conn);
-            return spawn_llama_server(&llama, &gguf);
+    // A chat runtime already serving :8001 or :8000 — report it as online.
+    if let Some(port) = detect_llm_port() {
+        let protocol = if port_responds(PROTOCOL_PORT) {
+            "already_online".to_string()
+        } else {
+            "unavailable".to_string()
+        };
+        drop(conn);
+        return Ok(BackendStartReport {
+            mode: "llama_server".to_string(),
+            protocol,
+            llm: "already_online".to_string(),
+            needs_llm_engine: false,
+            command: String::new(),
+            detail: format!("coPPeR chat engine is already online at http://127.0.0.1:{port}."),
+        });
+    }
+
+    let llama_server = detect_llama_server(Some(&conn));
+    let repo = detect_repo_root();
+    let llama_cpp_python = candidate_pythons(repo.as_deref())
+        .into_iter()
+        .find(|p| p.is_file() && python_has_llama_cpp(p));
+    let gguf = active_gguf_model_path(&conn);
+    let python_backend = detect_python_backend(Some(&conn));
+    drop(conn);
+
+    // 1) Document Protocol server on :8000 (coPPeR repo + Python env).
+    let mut protocol = "unavailable".to_string();
+    let mut commands: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    if let Some(backend) = python_backend {
+        if port_responds(PROTOCOL_PORT) {
+            protocol = "already_online".to_string();
+        } else {
+            match spawn_python_backend(&backend) {
+                Ok(report) => {
+                    protocol = "started".to_string();
+                    commands.push(report.command);
+                    details.push(report.detail);
+                }
+                Err(e) => details.push(format!("protocol server: {e}")),
+            }
+        }
+    }
+    let protocol_on_8000 = protocol != "unavailable";
+
+    // 2) GGUF LLM chat engine: :8001 beside the protocol server, or :8000
+    //    standalone for public user machines without the Python repo.
+    let needs_llm_engine = llama_server.is_none() && llama_cpp_python.is_none();
+    let mut llm = "not_installed".to_string();
+    let mut mode = "none".to_string();
+    if !needs_llm_engine {
+        if let Some(gguf) = &gguf {
+            let llm_port = llm_port_for(protocol_on_8000);
+            let mut report = match (&llama_server, llama_cpp_python.as_deref()) {
+                (Some(llama), _) => spawn_llama_server(llama, gguf, llm_port)?,
+                (None, Some(py)) => spawn_llama_cpp_server(py, gguf, llm_port)?,
+                (None, None) => return Err("no GGUF chat engine available on this PC".to_string()),
+            };
+            report.protocol = if protocol_on_8000 {
+                protocol.clone()
+            } else {
+                "unavailable".to_string()
+            };
+            mode = report.mode;
+            llm = report.llm;
+            commands.push(report.command);
+            details.push(report.detail);
+        } else {
+            llm = "model_missing".to_string();
         }
     }
 
-    // Mode B: local Python FastAPI backend.
-    if let Some(backend) = detect_python_backend(Some(&conn)) {
-        drop(conn);
-        return spawn_python_backend(&backend);
+    // Mode C: nothing startable and no chat engine on disk — clean
+    // public-setup guidance (no internal paths ever).
+    if mode == "none" && protocol == "unavailable" && needs_llm_engine {
+        return Err(
+            "No local inference engine found on this PC. Install one to enable model-generated answers:\n\
+             • Auto-install the standalone llama-server GGUF engine (downloads the official llama.cpp release), or\n\
+             • Select an existing llama-server / Python executable manually, or\n\
+             • Install the compulsory coPPeR base model (.gguf) first if it is missing."
+                .to_string(),
+        );
     }
 
-    // Mode C: public-ready setup guidance (no internal paths ever).
-    Err(
-        "No local inference engine found on this PC. Install one to enable model-generated answers:\n\
-         • Auto-install the standalone llama-server GGUF engine (downloads the official llama.cpp release), or\n\
-         • Select an existing llama-server / Python executable manually, or\n\
-         • Install the compulsory coPPeR base model (.gguf) first if it is missing."
-            .to_string(),
-    )
+    let detail = if !details.is_empty() {
+        details.join(" ")
+    } else if mode == "none" {
+        "llama-server is installed but no active coPPeR GGUF base model was found; install the compulsory model, then start the local backend."
+            .to_string()
+    } else {
+        format!("Document Protocol server {protocol} on :8000; GGUF chat engine {llm}.")
+    };
+    Ok(BackendStartReport {
+        mode,
+        protocol,
+        llm,
+        needs_llm_engine,
+        command: commands.join("; "),
+        detail,
+    })
 }
 
 /// Returns the active model's file path when it is a `.gguf` file.
@@ -636,7 +889,7 @@ pub fn extract_llama_server(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf
 pub fn install_local_inference_runtime(
     app: &AppHandle,
     state: &AppState,
-) -> Result<BackendStartOutcome, String> {
+) -> Result<BackendStartReport, String> {
     let os: &str = if cfg!(target_os = "windows") {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -736,15 +989,31 @@ pub fn install_local_inference_runtime(
         "Starting the local llama-server inference engine…",
     );
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    if let Some(gguf) = active_gguf_model_path(&conn) {
-        drop(conn);
-        return spawn_llama_server(&llama_path, &gguf);
+    let gguf = active_gguf_model_path(&conn);
+    drop(conn);
+    if let Some(gguf) = gguf {
+        // :8001 when the Document Protocol server occupies :8000, else standalone :8000.
+        let llm_port = llm_port_for(port_responds(PROTOCOL_PORT));
+        let mut report = spawn_llama_server(&llama_path, &gguf, llm_port)?;
+        report.protocol = if llm_port == LLM_PORT && port_responds(PROTOCOL_PORT) {
+            "already_online".to_string()
+        } else {
+            "unavailable".to_string()
+        };
+        return Ok(report);
     }
-    Ok(BackendStartOutcome {
+    Ok(BackendStartReport {
         mode: "llama_server".to_string(),
+        protocol: if port_responds(PROTOCOL_PORT) {
+            "already_online".to_string()
+        } else {
+            "unavailable".to_string()
+        },
+        llm: "model_missing".to_string(),
+        needs_llm_engine: false,
         command: llama_path.display().to_string(),
         detail: format!(
-            "Installed llama-server at {}. Start the local backend now (a coPPeR GGUF base model is required to serve it).",
+            "Installed llama-server at {}. Install the compulsory coPPeR GGUF base model, then start the local backend.",
             llama_path.display()
         ),
     })
@@ -758,7 +1027,7 @@ pub fn install_local_inference_runtime(
 pub fn install_local_inference_runtime_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<BackendStartOutcome, String> {
+) -> Result<BackendStartReport, String> {
     install_local_inference_runtime(&app, state.inner())
 }
 
@@ -770,7 +1039,7 @@ pub fn configure_backend_executable(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
-) -> Result<BackendStartOutcome, String> {
+) -> Result<BackendStartReport, String> {
     let candidate = PathBuf::from(&path);
     if !candidate.is_file() {
         return Err(format!("selected executable not found: {path}"));
