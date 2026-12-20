@@ -2,12 +2,13 @@
 //! compulsory coPPeR base model registry, the RAG chat-to-edit protocol and
 //! WebView2 hooks.
 
+pub mod backend_runtime;
 pub mod model_registry;
 pub mod rag_protocol;
 pub mod vram_guard;
 pub mod webview2_hooks;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
@@ -36,7 +37,7 @@ impl AppState {
         std::fs::create_dir_all(&documents_dir)
             .map_err(|e| format!("cannot create documents dir: {e}"))?;
 
-        let repo_root = detect_repo_root();
+        let repo_root = backend_runtime::detect_repo_root().unwrap_or_else(|| PathBuf::from("."));
 
         let db_path = data_dir.join("copper.db");
         let conn = Connection::open(&db_path)
@@ -63,31 +64,6 @@ fn local_app_data_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "LOCALAPPDATA is not set".to_string())
 }
 
-/// Locates the parent `coPPeR` repository root by walking up from the
-/// compile-time manifest dir, then from the running executable.
-fn detect_repo_root() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(root) = manifest
-        .ancestors()
-        .find(|p| p.join("exports").is_dir() && p.join("app").is_dir())
-    {
-        return root.to_path_buf();
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = exe
-            .ancestors()
-            .find(|p| p.join("exports").is_dir() && p.join("app").is_dir())
-        {
-            return root.to_path_buf();
-        }
-    }
-    manifest
-        .ancestors()
-        .nth(3)
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 /* ------------------------------------------------------------------ */
 /* Backend status + launcher commands                                  */
 /* ------------------------------------------------------------------ */
@@ -98,6 +74,11 @@ pub struct BackendStatus {
     pub port: u16,
     pub base_url: String,
     pub detail: String,
+    /// `true` when a local inference engine exists on this machine
+    /// (`llama-server` binary or a Python FastAPI environment).
+    pub engine_installed: bool,
+    /// Clean public-setup guidance (zero internal dev paths) when offline.
+    pub guidance: String,
 }
 
 async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
@@ -108,74 +89,63 @@ async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
 }
 
 #[tauri::command]
-async fn get_backend_status() -> BackendStatus {
+async fn get_backend_status(state: tauri::State<'_, AppState>) -> Result<BackendStatus, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(1500))
         .build()
         .unwrap_or_default();
+    let engine = {
+        let conn = state.db.lock().ok();
+        backend_runtime::engine_availability(conn.as_deref())
+    };
     if probe_port(&client, 8000).await.is_some() {
-        return BackendStatus {
+        return Ok(BackendStatus {
             online: true,
             port: 8000,
             base_url: "http://127.0.0.1:8000".to_string(),
-            detail: "Local coPPeR workspace app (uvicorn) is online on :8000.".to_string(),
-        };
+            detail: "Local coPPeR backend is online on :8000.".to_string(),
+            engine_installed: true,
+            guidance: String::new(),
+        });
     }
     if probe_port(&client, 8001).await.is_some() {
-        return BackendStatus {
+        return Ok(BackendStatus {
             online: true,
             port: 8001,
             base_url: "http://127.0.0.1:8001".to_string(),
             detail: "Local coPPeR inference server is online on :8001.".to_string(),
-        };
+            engine_installed: true,
+            guidance: String::new(),
+        });
     }
-    BackendStatus {
+    let (detail, guidance) = if engine.any {
+        (
+            "No local coPPeR backend detected on :8000 or :8001; using the Rust deterministic fallback.".to_string(),
+            "A local inference engine was found but is not running. Start it, or auto-install the standalone GGUF engine.".to_string(),
+        )
+    } else {
+        (
+            "No local coPPeR backend or inference engine is installed on this PC.".to_string(),
+            "No inference engine found. Auto-install the local llama-server GGUF engine, or select an existing llama-server / Python executable.".to_string(),
+        )
+    };
+    Ok(BackendStatus {
         online: false,
         port: 8000,
         base_url: "http://127.0.0.1:8000".to_string(),
-        detail: "No local coPPeR backend detected on :8000 or :8001; using the Rust deterministic fallback.".to_string(),
-    }
+        detail,
+        engine_installed: engine.any,
+        guidance,
+    })
 }
 
-/// Spawns `..\build\.venv\Scripts\python.exe -m uvicorn app.workspace_app:app
-/// --host 127.0.0.1 --port 8000` in the background from the repo root.
+/// Starts the local coPPeR backend with runtime-only discovery:
+/// Mode A (standalone `llama-server` serving the active coPPeR GGUF),
+/// then Mode B (local Python FastAPI uvicorn backend), then Mode C
+/// (clean public-setup guidance error with zero internal dev paths).
 #[tauri::command]
 fn start_local_backend(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let venv_python = state
-        .repo_root
-        .join("build")
-        .join(".venv")
-        .join("Scripts")
-        .join("python.exe");
-    if !venv_python.is_file() {
-        return Err(format!(
-            "project venv python not found at {}",
-            venv_python.display()
-        ));
-    }
-    let mut cmd = std::process::Command::new(&venv_python);
-    cmd.arg("-m")
-        .arg("uvicorn")
-        .arg("app.workspace_app:app")
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg("8000")
-        .current_dir(&state.repo_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: never flash a console window.
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn local coPPeR backend: {e}"))?;
-    Ok(format!(
-        "Started local coPPeR backend: {} -m uvicorn app.workspace_app:app --host 127.0.0.1 --port 8000",
-        venv_python.display()
-    ))
+    backend_runtime::start_local_backend_with_state(state.inner()).map(|o| o.detail)
 }
 
 /* ------------------------------------------------------------------ */
@@ -230,9 +200,11 @@ pub fn run() {
             model_registry::set_active_model,
             model_registry::delete_model,
             model_registry::store_model_api_key,
-            // backend status + launcher
+            // backend status + launcher (runtime discovery, public-ready)
             get_backend_status,
             start_local_backend,
+            backend_runtime::install_local_inference_runtime_cmd,
+            backend_runtime::configure_backend_executable,
             // VRAM guard
             check_and_reclaim_vram_for_copper,
             // overlay coordination

@@ -18,7 +18,7 @@ import type {
   UploadedDocument,
   VramGuardReport,
 } from "./types/copper";
-import { invokeCmd, onEvent } from "./lib/tauriClient";
+import { invokeCmd, onEvent, pickBackendExecutable } from "./lib/tauriClient";
 import BaseModelGateModal from "./components/BaseModelGateModal";
 import ModelsDrawer from "./components/ModelsDrawer";
 import DocumentSidebar from "./components/DocumentSidebar";
@@ -61,6 +61,8 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [vramReport, setVramReport] = useState<VramGuardReport | null>(null);
   const [reclaiming, setReclaiming] = useState(false);
+  const [installingEngine, setInstallingEngine] = useState(false);
+  const [configuringEngine, setConfiguringEngine] = useState(false);
 
   const activeModel = models.find((m) => m.is_active) ?? null;
   const baseInstalled = baseStatus?.installed === true;
@@ -227,6 +229,47 @@ export default function App() {
       setNotice(`Backend start failed: ${String(err)}`);
     } finally {
       setStartingBackend(false);
+    }
+  };
+
+  /* Public-ready setup: one-click llama.cpp runtime installer + custom
+     engine/Python picker, both surfaced directly in the offline banner. */
+  const autoInstallEngine = async () => {
+    setInstallingEngine(true);
+    try {
+      const outcome = await invokeCmd<{ detail: string }>(
+        "install_local_inference_runtime",
+      );
+      setNotice(
+        outcome?.detail ?? "Local llama-server inference engine installed.",
+      );
+      await refreshBackend();
+    } catch (err) {
+      setNotice(`Engine auto-install failed: ${String(err)}`);
+    } finally {
+      setInstallingEngine(false);
+    }
+  };
+
+  const selectEngineExecutable = async () => {
+    setConfiguringEngine(true);
+    try {
+      const picked = await pickBackendExecutable();
+      if (picked.error) {
+        setNotice(picked.error);
+        return;
+      }
+      if (!picked.path) return;
+      const outcome = await invokeCmd<{ detail: string }>(
+        "configure_backend_executable",
+        { path: picked.path },
+      );
+      setNotice(outcome?.detail ?? `Backend configured: ${picked.path}`);
+      await refreshBackend();
+    } catch (err) {
+      setNotice(`Engine configuration failed: ${String(err)}`);
+    } finally {
+      setConfiguringEngine(false);
     }
   };
 
@@ -476,6 +519,33 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {backend && !backend.online && !backend.engine_installed && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-4 py-2 text-xs">
+          <span className="text-neutral-300">
+            {backend.guidance ||
+              "No local inference engine found on this PC."}
+          </span>
+          <button
+            type="button"
+            disabled={installingEngine || configuringEngine}
+            onClick={() => void autoInstallEngine()}
+            className="rounded-full bg-copper-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-copper-500 disabled:opacity-50"
+            title="Download the official llama.cpp release and start the local GGUF inference engine"
+          >
+            {installingEngine ? "Installing engine…" : "Auto-Install Local Engine"}
+          </button>
+          <button
+            type="button"
+            disabled={installingEngine || configuringEngine}
+            onClick={() => void selectEngineExecutable()}
+            className="rounded-full border border-neutral-600 px-3 py-1 text-[11px] font-semibold text-neutral-200 transition hover:border-copper-500 disabled:opacity-50"
+            title="Choose an existing llama-server or Python executable"
+          >
+            {configuringEngine ? "Configuring…" : "Select Engine / Python..."}
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div className="flex items-center justify-between gap-3 border-b border-neutral-800 bg-copper-900/30 px-4 py-1.5 text-xs text-copper-200">

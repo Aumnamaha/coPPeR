@@ -685,6 +685,13 @@ pub async fn backend_apply_edit(
         .map_err(|e| format!("backend apply parse error: {e}"))
 }
 
+/// Dual-protocol inference client.
+///
+/// When `:8000` is online it first tries the native coPPeR `/chat` endpoint
+/// (then `/generate`), and if the port is served by `llama-server` or any
+/// other OpenAI-compatible runtime it seamlessly falls back to
+/// `POST /v1/chat/completions` with the grounded RAG document context, so
+/// public users get full model-generated answers out of the box.
 pub async fn backend_chat(
     client: &reqwest::Client,
     base_url: &str,
@@ -692,7 +699,35 @@ pub async fn backend_chat(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, String> {
-    let body = serde_json::json!({
+    let base = base_url.trim_end_matches('/');
+
+    // Protocol 1: native coPPeR `/chat` (OpenAI-style messages payload).
+    let native_body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "temperature": 0.2,
+        "max_tokens": 512
+    });
+    if let Ok(text) = post_native_chat(client, &format!("{base}/chat"), &native_body).await {
+        return Ok(text);
+    }
+    // Protocol 1b: native coPPeR `/generate` (prompt-style payload).
+    let generate_body = serde_json::json!({
+        "model": model,
+        "prompt": format!("{system_prompt}\n\n{user_prompt}"),
+        "temperature": 0.2,
+        "max_tokens": 512
+    });
+    if let Ok(text) = post_native_chat(client, &format!("{base}/generate"), &generate_body).await {
+        return Ok(text);
+    }
+
+    // Protocol 2: OpenAI-compatible `/v1/chat/completions` (llama-server,
+    // LM Studio, Ollama, vLLM, any public inference runtime).
+    let openai_body = serde_json::json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -703,11 +738,8 @@ pub async fn backend_chat(
         "stream": false
     });
     let resp = client
-        .post(format!(
-            "{}/v1/chat/completions",
-            base_url.trim_end_matches('/')
-        ))
-        .json(&body)
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&openai_body)
         .send()
         .await
         .map_err(|e| format!("backend chat request failed: {e}"))?;
@@ -719,9 +751,40 @@ pub async fn backend_chat(
         .await
         .map_err(|e| format!("backend chat parse error: {e}"))?;
     json.pointer("/choices/0/message/content")
+        .or_else(|| json.pointer("/content"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "backend chat response missing content".to_string())
+}
+
+/// POSTs to a native coPPeR endpoint (`/chat` or `/generate`) and extracts
+/// the answer text; `Err` on any transport/HTTP/shape failure so the caller
+/// can fall through to the OpenAI-compatible protocol.
+async fn post_native_chat(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<String, String> {
+    let resp = client
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("native backend chat request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("native backend returned {}", resp.status()));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("native backend parse error: {e}"))?;
+    json.pointer("/choices/0/message/content")
+        .or_else(|| json.pointer("/response"))
+        .or_else(|| json.pointer("/answer"))
+        .or_else(|| json.pointer("/content"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "native backend response missing content".to_string())
 }
 
 /* ------------------------------------------------------------------ */

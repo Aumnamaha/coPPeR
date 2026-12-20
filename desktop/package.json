@@ -1,7 +1,7 @@
 {
   "name": "copper-desktop",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "coPPeR Desktop - Windows desktop app with compulsory coPPeR base model and RAG chat-to-edit workspace",
   "scripts": {

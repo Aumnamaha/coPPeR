@@ -1,6 +1,6 @@
 [package]
 name = "copper-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "coPPeR Desktop - Windows desktop app with compulsory coPPeR base model and RAG document chat-to-edit workspace"
 authors = ["Aum Namaha"]
 edition = "2021"

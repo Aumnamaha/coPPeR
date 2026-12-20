@@ -82,6 +82,42 @@ export async function pickModelFile(): Promise<PickModelFileResult> {
   }
 }
 
+/**
+ * Opens the native OS file picker for a local inference engine executable
+ * (`llama-server[.exe]`) or a Python interpreter (`python.exe`). Used by
+ * the public-setup banner via `configure_backend_executable`.
+ */
+export async function pickBackendExecutable(): Promise<PickModelFileResult> {
+  if (!isTauriRuntime()) {
+    return {
+      path: null,
+      error: "The native file picker is only available in the installed desktop app.",
+    };
+  }
+  try {
+    const selected = await openNativeDialog({
+      title: "Select Inference Engine (llama-server) or Python",
+      multiple: false,
+      directory: false,
+      filters: [
+        {
+          name: "Inference Engine / Python",
+          extensions: ["exe"],
+        },
+      ],
+    });
+    if (selected === null) {
+      return { path: null, error: null };
+    }
+    return {
+      path: typeof selected === "string" ? selected : String(selected),
+      error: null,
+    };
+  } catch (err) {
+    return { path: null, error: `Could not open the file picker: ${String(err)}` };
+  }
+}
+
 export async function onEvent<T>(
   event: string,
   handler: (payload: T) => void,
@@ -141,6 +177,9 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
         port: 8000,
         base_url: "http://127.0.0.1:8000",
         detail: "Browser preview: local coPPeR backend not reachable.",
+        engine_installed: false,
+        guidance:
+          "Browser preview: no inference engine. In the installed app you can auto-install the local llama-server engine or select an existing executable.",
       } satisfies BackendStatus);
     case "list_documents":
       return answer([] as UploadedDocument[]);
@@ -190,6 +229,8 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
       return answer({ vram_report: null } satisfies SetActiveModelOutcome);
     case "install_copper_base":
     case "start_local_backend":
+    case "install_local_inference_runtime":
+    case "configure_backend_executable":
     case "delete_model":
     case "upload_document":
     case "delete_document":

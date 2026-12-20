@@ -109,6 +109,10 @@ export interface BackendStatus {
   port: number;
   base_url: string;
   detail: string;
+  /** True when a local inference engine exists (llama-server or Python env). */
+  engine_installed: boolean;
+  /** Clean public-setup guidance when offline (zero internal dev paths). */
+  guidance: string;
 }
 
 export interface ApplyOutcome {
