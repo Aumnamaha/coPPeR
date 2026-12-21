@@ -63,7 +63,14 @@ def validate_endpoint_url(
             "remote endpoint requires explicit user consent "
             "(allow_remote_egress=True)"
         )
-    allowlist_raw = os.environ.get("COPPER_ALLOWED_REMOTE_ENDPOINTS", "")
+    allowlist_raw = ",".join(
+        os.environ.get(name, "")
+        for name in (
+            "COPPER_ALLOWED_REMOTE_ENDPOINTS",
+            "COPPER_ALLOWED_REMOTE_HOSTS",
+            "COPPER_ENDPOINT_ALLOWLIST",
+        )
+    )
     allowlist = {
         entry.strip().lower().rstrip("/")
         for entry in allowlist_raw.split(",")
@@ -349,11 +356,10 @@ class ModelRouter:
         workspace_app_path = Path(__file__).resolve().parent / "workspace_app.py"
         quoted_model = _ps_single_quote(str(export_path))
         quoted_workspace = _ps_single_quote(str(workspace_app_path))
-        safe_comment_path = str(export_path).replace("\r", " ").replace("\n", " ")
         launch_script = (
             "#!/usr/bin/env pwsh\n"
             "# coPPeR Intel Arc A750 Launcher (auto-generated)\n"
-            f"# GGUF: {safe_comment_path}\n"
+            "# GGUF model path is assigned to $modelPath below.\n"
             f'# SHA256: {gguf_hash or "N/A"}\n'
             "\n"
             'Write-Host "[coPPeR] Starting llama-server for Arc A750..." -ForegroundColor Cyan\n'

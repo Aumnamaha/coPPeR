@@ -1,6 +1,7 @@
 r"""Tests for Phase 7: desktop overlay, editor bridge, inference server, Docker config."""
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import sys
 from pathlib import Path
@@ -118,7 +119,7 @@ class TestInferenceServerEndpoints:
         # Import and create test client
         from app.inference_server import app as _app
 
-        self.client = TestClient(_app)
+        self.client = make_test_client(_app)
 
     def test_health_endpoint(self) -> None:
         """GET /health returns only non-sensitive metadata."""

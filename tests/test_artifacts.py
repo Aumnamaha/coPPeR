@@ -6,6 +6,7 @@ Covers:
 """
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import sys
 import zipfile
@@ -66,6 +67,19 @@ class TestArtifactStoreCRUD:
     def test_get_nonexistent_returns_none(self, store: ArtifactStore) -> None:
         """get_note for a missing slug returns None."""
         assert store.get_note("does-not-exist") is None
+
+    def test_artifact_slug_override_traversal_rejected(self, tmp_path: Path) -> None:
+        """Traversal/invalid slug overrides raise; get/delete reject quietly."""
+        from artifact_store import ArtifactStore
+
+        base = tmp_path / "slug_store"
+        store = ArtifactStore(str(base))
+        for bad in ("../escape", "..\\escape", "a/b", "CON", "file:stream", "UPPER", "a" * 65):
+            with pytest.raises(ValueError):
+                store.save_note("x", "content", slug_override=bad)
+            assert store.get_note(bad) is None
+            assert store.delete_note(bad) is False
+        assert not (tmp_path / "escape.md").exists()
 
     def test_list_notes_empty(self, store: ArtifactStore) -> None:
         """list_notes returns empty list when no artifacts exist."""
@@ -221,7 +235,7 @@ class TestApiListArtifacts:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.get("/api/artifacts")
         assert resp.status_code == 200
         body = resp.json()
@@ -244,7 +258,7 @@ class TestApiGetArtifact:
         # Pre-create via store directly (to avoid module cache issues)
         _store.save_note("Test Artifact", "Hello from API")
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.get("/api/artifacts/test-artifact")
         assert resp.status_code == 200
         body = resp.json()
@@ -260,7 +274,7 @@ class TestApiGetArtifact:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.get("/api/artifacts/nonexistent-slug")
         assert resp.status_code == 404
 
@@ -277,7 +291,7 @@ class TestApiCreateArtifact:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/artifacts",
             json={"title": "New Note", "content": "Body text.", "type": "note"},
@@ -296,7 +310,7 @@ class TestApiCreateArtifact:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/artifacts",
             json={
@@ -326,7 +340,7 @@ class TestApiDeleteArtifact:
         # Pre-create via store directly
         _store.save_note("To Remove", "content")
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.delete("/api/artifacts/to-remove")
         assert resp.status_code == 200
         body = resp.json()
@@ -341,7 +355,7 @@ class TestApiDeleteArtifact:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.delete("/api/artifacts/ghost-artifact")
         assert resp.status_code == 404
 
@@ -358,8 +372,8 @@ class TestApiExportDocx:
 
         _inf_mod._artifact_store = None
 
-        out_file = str(tmp_path / "export.docx")
-        client = TestClient(_inf_mod.app)
+        out_file = str(_store.base_dir / "export.docx")
+        client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/artifacts/export-docx",
             json={
@@ -381,7 +395,7 @@ class TestApiExportDocx:
 
         _inf_mod._artifact_store = None
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/artifacts/export-docx",
             json={"title": "No Path"},
@@ -446,7 +460,7 @@ class TestWorkspaceBridgeArtifacts:
         """WorkspaceBridge.export_docx() creates a valid .docx file."""
         from app.workspace_app import WorkspaceBridge
 
-        out_file = str(tmp_path / "bridge_export.docx")
+        out_file = str(tmp_path / "bridge_notes" / "bridge_export.docx")
         bridge = WorkspaceBridge()
         result = bridge.export_docx(
             title="Bridge Export", content="# Hello\n\nWorld.", output_path=out_file

@@ -1,3 +1,4 @@
+from tests.conftest import make_test_client
 #!/usr/bin/env python3
 r"""Phase 12 tests: ModelRouter, /api/models endpoints, Arc A750 bundle, Launch_coPPeR.bat, build_windows_app.py."""
 
@@ -162,7 +163,7 @@ class TestApiModelsEndpoints:
     """FastAPI TestClient tests for /api/models endpoints."""
 
     def setup_method(self):
-        self.client = TestClient(fastapi_app, raise_server_exceptions=True)
+        self.client = make_test_client(fastapi_app, raise_server_exceptions=True)
         _reset_model_router_cache()
 
     def teardown_method(self):
@@ -465,7 +466,7 @@ class TestModelRouterIntegration:
         import app.inference_server as inf_mod
 
         assert inf_mod._model_router is None  # Not yet loaded
-        client = TestClient(fastapi_app, raise_server_exceptions=True)
+        client = make_test_client(fastapi_app, raise_server_exceptions=True)
         resp = client.get("/api/models")
         assert resp.status_code == 200
         assert inf_mod._model_router is not None  # Now loaded
@@ -474,7 +475,7 @@ class TestModelRouterIntegration:
         """Test that multiple API calls share the same ModelRouter instance."""
         import app.inference_server as inf_mod
 
-        client = TestClient(fastapi_app, raise_server_exceptions=True)
+        client = make_test_client(fastapi_app, raise_server_exceptions=True)
         _ = client.get("/api/models")
         first_router = inf_mod._model_router
         _ = client.post("/api/models/select", json={"profile_id": "copper-1b-gguf"})

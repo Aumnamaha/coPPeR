@@ -1,9 +1,9 @@
 """Shared pytest configuration for coPPeR tests.
 
-Provides a deterministic localhost session token and keeps legacy TestClient
-calls (no explicit headers) working against the localhost auth middleware.
-Security tests that need missing/wrong credentials pass explicit ``headers``
-or a custom ``base_url``.
+Provides a deterministic localhost session token, a helper for authenticated
+TestClient calls, and a per-test workspace allowlist root for path-confinement
+tests.  Security tests that need missing/wrong credentials or a foreign host
+use the raw Starlette ``TestClient`` directly.
 """
 
 from __future__ import annotations
@@ -14,23 +14,17 @@ import pytest
 
 os.environ.setdefault("COPPER_SESSION_TOKEN", "test-session-token")
 
-import starlette.testclient as _testclient  # noqa: E402
-
-_original_init = _testclient.TestClient.__init__
+from fastapi.testclient import TestClient  # noqa: E402
 
 
-def _compat_init(self, app, *args, **kwargs):  # type: ignore[no-untyped-def]
-    base_url = kwargs.get("base_url", "http://testserver")
-    if "://testserver" in str(base_url):
-        kwargs["base_url"] = "http://127.0.0.1:8088"
-    if "headers" not in kwargs or kwargs.get("headers") is None:
+def make_test_client(app, **kwargs):
+    """Build a TestClient with loopback Host and session token by default."""
+    kwargs.setdefault("base_url", "http://127.0.0.1:8088")
+    if kwargs.get("headers") is None:
         from app.local_auth import get_session_token
 
         kwargs["headers"] = {"X-coPPeR-Token": get_session_token()}
-    _original_init(self, app, *args, **kwargs)
-
-
-_testclient.TestClient.__init__ = _compat_init
+    return TestClient(app, **kwargs)
 
 
 @pytest.fixture(autouse=True)

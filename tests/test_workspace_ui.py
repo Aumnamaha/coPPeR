@@ -7,6 +7,7 @@ Covers:
 """
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import sys
 from pathlib import Path
@@ -32,7 +33,7 @@ class TestWorkspaceHTML:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/workspace", timeout=5)
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -85,7 +86,7 @@ class TestWorkspaceHTML:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/workspace/styles.css", timeout=5)
         assert resp.status_code == 200
         css_text = resp.text
@@ -100,7 +101,7 @@ class TestWorkspaceHTML:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/workspace/app.js", timeout=5)
         assert resp.status_code == 200
         js_text = resp.text
@@ -126,7 +127,7 @@ class TestWorkspaceAPI:
         ):
             from fastapi.testclient import TestClient
 
-            client = TestClient(_inf_mod.app)
+            client = make_test_client(_inf_mod.app)
             resp = client.post("/api/workspace/capture")
             assert resp.status_code == 200
             body = resp.json()
@@ -139,7 +140,7 @@ class TestWorkspaceAPI:
 
         import app.inference_server as _inf_mod
 
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/workspace/apply",
             json={"text": "edited"},
@@ -157,7 +158,7 @@ class TestWorkspaceAPI:
         with patch("app.editor_bridge.apply_selection_replacement", return_value=True):
             from fastapi.testclient import TestClient
 
-            client = TestClient(_inf_mod.app)
+            client = make_test_client(_inf_mod.app)
             nonce_resp = client.get("/api/workspace/apply-nonce")
             assert nonce_resp.status_code == 200
             nonce = nonce_resp.json()["nonce"]
@@ -178,7 +179,7 @@ class TestWorkspaceAPI:
         import app.inference_server as _inf_mod
 
         monkeypatch.setenv("COPPER_ENABLE_HTTP_PASTE", "1")
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         nonce = client.get("/api/workspace/apply-nonce").json()["nonce"]
         resp = client.post(
             "/api/workspace/apply",
@@ -233,7 +234,7 @@ class TestWorkspaceProtocolAPI:
         doc = tmp_path / "report.md"
         doc.write_text("# Title\n\n## Intro\n\nhello world\n", encoding="utf-8")
 
-        client = TestClient(ws_app)
+        client = make_test_client(ws_app)
         resp = client.post("/api/protocol/inspect", json={"path": str(doc)})
         assert resp.status_code == 200
         body = resp.json()
@@ -248,7 +249,7 @@ class TestWorkspaceProtocolAPI:
 
         from app.workspace_app import app as ws_app
 
-        client = TestClient(ws_app)
+        client = make_test_client(ws_app)
         resp = client.post(
             "/api/protocol/inspect",
             json={"path": str(tmp_path / "no_such_file.md")},
@@ -264,7 +265,7 @@ class TestWorkspaceProtocolAPI:
         doc = tmp_path / "notes.md"
         doc.write_text("# Draft\n\nalpha beta\n", encoding="utf-8")
 
-        client = TestClient(ws_app)
+        client = make_test_client(ws_app)
         resp = client.post(
             "/api/protocol/apply",
             json={
@@ -297,7 +298,7 @@ class TestWorkspaceProtocolAPI:
         original = b"AC1027\x00\x01\x02binary-cad-payload"
         dwg.write_bytes(original)
 
-        client = TestClient(ws_app)
+        client = make_test_client(ws_app)
         resp = client.post(
             "/api/protocol/apply",
             json={
@@ -322,7 +323,7 @@ class TestSSEStreamingContract:
         import app.inference_server as _inf_mod
 
         # Without model loaded, should return 503 — but we verify the streaming path exists
-        client = TestClient(_inf_mod.app)
+        client = make_test_client(_inf_mod.app)
         payload = {
             "messages": [{"role": "user", "content": "Hello"}],
             "stream": True,

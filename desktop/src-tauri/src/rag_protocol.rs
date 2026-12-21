@@ -484,7 +484,13 @@ pub fn ingest_document(
     let root = fs::canonicalize(documents_dir).map_err(|e| e.to_string())?;
     let stored_path = unique_path(&root, &safe_name);
     fs::write(&stored_path, bytes).map_err(|e| e.to_string())?;
-    let stored_path = validate_workspace_path(&stored_path.to_string_lossy(), &root)?;
+    let stored_path = fs::canonicalize(&stored_path).map_err(|e| e.to_string())?;
+    if !stored_path.starts_with(&root) {
+        return Err(format!(
+            "path is outside the allowed workspace: {}",
+            stored_path.display()
+        ));
+    }
 
     let (text, note) = extract_text(&safe_name, bytes);
     let chunks = chunk_text(&text, CHUNK_SIZE, CHUNK_OVERLAP);
@@ -1552,6 +1558,29 @@ mod tests {
         assert!(sanitize_file_name("../evil.md").is_err());
         assert!(sanitize_file_name("a:b.md").is_err());
         assert_eq!(sanitize_file_name("good file.md").unwrap(), "good file.md");
+    }
+
+    #[test]
+    fn sanitize_file_name_rejects_reserved_and_ads() {
+        for bad in [
+            "CON",
+            "CON.md",
+            "nul.txt",
+            "COM1.md",
+            "LPT9.txt",
+            "file.md:stream",
+            "trailing.",
+            "trailing ",
+        ] {
+            assert!(
+                sanitize_file_name(bad).is_err(),
+                "expected unsafe file name rejection: {bad}"
+            );
+        }
+        assert_eq!(
+            sanitize_file_name("safe-report.md").unwrap(),
+            "safe-report.md"
+        );
     }
 
     #[test]

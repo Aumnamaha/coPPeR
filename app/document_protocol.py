@@ -122,8 +122,13 @@ def _canonicalise_checked(raw: str | Path, label: str = "path") -> Path:
 def get_allowed_workspace_roots() -> list[Path]:
     """Return the configured/allowlisted workspace roots (canonicalised)."""
     roots: list[Path] = []
-    for env_name in ("COPPER_WORKSPACE_DIR", "COPPER_ALLOWED_WORKSPACE_ROOTS"):
-        raw = os.environ.get(env_name, "")
+    configured = os.environ.get("COPPER_WORKSPACE_DIR", "").strip()
+    env_sources = (
+        [configured]
+        if configured
+        else [os.environ.get("COPPER_ALLOWED_WORKSPACE_ROOTS", "")]
+    )
+    for raw in env_sources:
         if not raw:
             continue
         for entry in raw.split(os.pathsep):

@@ -13,6 +13,7 @@ Covers:
 """
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import hashlib
 import json
@@ -670,7 +671,7 @@ class TestProtocolAPIEndpoints:
 
     @pytest.fixture()
     def client(self):
-        return TestClient(fastapi_app)
+        return make_test_client(fastapi_app)
 
     def test_inspect_markdown(self, client, md_file: Path):
         resp = client.post("/api/protocol/inspect", json={"path": str(md_file)})

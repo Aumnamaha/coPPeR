@@ -8,6 +8,7 @@ Covers:
 """
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import ctypes
 import sys
@@ -308,7 +309,7 @@ class TestOverlayServerIntegration:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         payload = self._build_edit_span_payload()
         resp = client.post("/v1/edit-span", json=payload, timeout=5)
 
@@ -325,7 +326,7 @@ class TestOverlayServerIntegration:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         payload = self._build_edit_span_payload()
         resp = client.post("/v1/edit-span", json=payload, timeout=5)
 
@@ -341,7 +342,7 @@ class TestOverlayServerIntegration:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/health", timeout=5)
         assert resp.status_code == 200
         body = resp.json()
@@ -357,7 +358,7 @@ class TestHealthEndpointBackendMetadata:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/health", timeout=5)
         assert resp.status_code == 200
         body = resp.json()
@@ -371,7 +372,7 @@ class TestHealthEndpointBackendMetadata:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         resp = client.get("/health", timeout=5)
         assert resp.status_code == 200
         body = resp.json()
@@ -389,7 +390,7 @@ class TestChatCompletionsEndpoint:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         payload = {
             "messages": [
                 {"role": "user", "content": "Hello"},
@@ -447,7 +448,7 @@ class TestChatCompletionsEndpoint:
 
         from app.inference_server import app as server_app
 
-        client = TestClient(server_app)
+        client = make_test_client(server_app)
         payload = {
             "messages": [
                 {"role": "user", "content": "Hello"},

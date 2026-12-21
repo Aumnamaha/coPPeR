@@ -1178,6 +1178,10 @@ async def api_export_docx(req: dict[str, Any]) -> dict[str, Any]:
 
     if not out_path:
         raise HTTPException(status_code=400, detail="Missing 'output_path' field")
+    try:
+        validate_workspace_path(out_path, label="output_path")
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     result = _get_artifact_store().export_to_docx(title, content, out_path)
     if "error" in result:

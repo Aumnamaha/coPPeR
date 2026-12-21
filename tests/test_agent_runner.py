@@ -7,6 +7,7 @@ Covers:
 """
 
 from __future__ import annotations
+from tests.conftest import make_test_client
 
 import os
 import sys
@@ -234,7 +235,7 @@ def client(api_store: Path):
     """Create a FastAPI TestClient with the inference server app."""
     from inference_server import app as server_app
 
-    return TestClient(server_app)
+    return make_test_client(server_app)
 
 
 class TestWorkJobsAPI:
