@@ -72,10 +72,10 @@ class TestModelRouter:
         from app.model_router import ModelRouter
 
         router = ModelRouter(config_dir=str(tmp_path))
-        result = router.select_profile("qwen-35b-lan")
+        result = router.select_profile("copper-1b-gguf")
         assert result["success"] is True
         active = router.get_active_profile()
-        assert active["profile_id"] == "qwen-35b-lan"
+        assert active["profile_id"] == "copper-1b-gguf"
 
     def test_select_profile_with_url_override(self, tmp_path):
         from app.model_router import ModelRouter
@@ -83,12 +83,12 @@ class TestModelRouter:
         router = ModelRouter(config_dir=str(tmp_path))
         result = router.select_profile(
             "copper-1b-gguf",
-            endpoint_url="http://custom:9999/v1",
+            endpoint_url="http://127.0.0.1:9999/v1",
             model_name="my-model.gguf",
         )
         assert result["success"] is True
         active = router.get_active_profile()
-        assert active["endpoint_url"] == "http://custom:9999/v1"
+        assert active["endpoint_url"] == "http://127.0.0.1:9999/v1"
         assert active["model_name"] == "my-model.gguf"
 
     def test_select_unknown_profile_raises(self, tmp_path):
@@ -124,7 +124,9 @@ class TestModelRouter:
         from app.model_router import ModelRouter
 
         router = ModelRouter(config_dir=str(tmp_path))
-        result = router.generate_arc_a750_bundle(export_dir="exports_nonexistent")
+        result = router.generate_arc_a750_bundle(
+            export_dir=str(tmp_path / "exports_nonexistent")
+        )
         assert result["success"] is True
         assert "bundle_dir" in result
         # Verify files created
@@ -195,27 +197,30 @@ class TestApiModelsEndpoints:
 
     def test_select_model_endpoint(self, clean_workspace):
         resp = self.client.post(
-            "/api/models/select", json={"profile_id": "qwen-35b-lan"}
+            "/api/models/select", json={"profile_id": "copper-1b-gguf"}
         )
         assert resp.status_code == 200
         data = resp.json()
         assert data["success"] is True
-        assert data["active_profile"]["profile_id"] == "qwen-35b-lan"
+        assert data["active_profile"]["profile_id"] == "copper-1b-gguf"
 
     def test_select_model_with_url(self, clean_workspace):
         resp = self.client.post(
             "/api/models/select",
             json={
                 "profile_id": "copper-1b-gguf",
-                "endpoint_url": "http://custom:9000/v1",
+                "endpoint_url": "http://127.0.0.1:9000/v1",
             },
         )
         assert resp.status_code == 200
         data = resp.json()
-        assert data["active_profile"]["endpoint_url"] == "http://custom:9000/v1"
+        assert data["active_profile"]["endpoint_url"] == "http://127.0.0.1:9000/v1"
 
     def test_arc_bundle_endpoint(self, clean_workspace):
-        resp = self.client.post("/api/models/arc-bundle")
+        resp = self.client.post(
+            "/api/models/arc-bundle",
+            json={"export_dir": str(clean_workspace / "exports")},
+        )
         assert resp.status_code == 200
         data = resp.json()
         assert data["success"] is True
@@ -472,7 +477,7 @@ class TestModelRouterIntegration:
         client = TestClient(fastapi_app, raise_server_exceptions=True)
         _ = client.get("/api/models")
         first_router = inf_mod._model_router
-        _ = client.post("/api/models/select", json={"profile_id": "byok-cloud"})
+        _ = client.post("/api/models/select", json={"profile_id": "copper-1b-gguf"})
         assert inf_mod._model_router is first_router  # Same singleton
 
 

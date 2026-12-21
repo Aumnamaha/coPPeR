@@ -525,37 +525,95 @@ def _run_pytorch_inference(
     return result
 
 
-def _run_llama_cpp_proxy(prompt: str, max_new_tokens: int = 128) -> str:
-    """Proxy to an external llama-server (GGUF) instance."""
+_MAX_PROXY_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB cap
+
+
+def _remote_egress_consent() -> bool:
+    return os.environ.get("COPPER_ALLOW_REMOTE_EGRESS") == "1"
+
+
+def _resolve_proxy_url(backend: str, default_url: str) -> str:
+    """Resolve and validate the active profile endpoint for a proxy backend."""
+    try:
+        from .model_router import validate_endpoint_url
+    except ImportError:  # imported as a top-level module
+        from model_router import validate_endpoint_url  # type: ignore[no-redef]
+
+    url = default_url
+    consent = _remote_egress_consent()
+    try:
+        router = _get_model_router()
+        profile = router.get_active_profile()
+    except Exception:  # noqa: BLE001
+        profile = None
+    if profile and profile.get("backend") == backend and profile.get("endpoint_url"):
+        url = str(profile["endpoint_url"])
+        consent = consent or bool(profile.get("allow_remote_egress"))
+    try:
+        return validate_endpoint_url(url, allow_remote_egress=consent)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def _post_json_limited(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST JSON with redirects disabled, timeouts, and a response byte cap."""
     import requests
 
-    url = os.environ.get("LLAMA_CPP_URL", _LLAMA_CPP_URL)
+    with requests.post(
+        url,
+        json=payload,
+        timeout=(5, 30),
+        allow_redirects=False,
+        stream=True,
+    ) as resp:
+        if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+            raise HTTPException(
+                status_code=502, detail="proxy redirect refused"
+            )
+        resp.raise_for_status()
+        body = bytearray()
+        for chunk in resp.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            body.extend(chunk)
+            if len(body) > _MAX_PROXY_RESPONSE_BYTES:
+                raise HTTPException(
+                    status_code=502, detail="proxy response exceeded size limit"
+                )
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=502, detail="proxy returned invalid JSON"
+            ) from exc
+        return data if isinstance(data, dict) else {}
+
+
+def _run_llama_cpp_proxy(prompt: str, max_new_tokens: int = 128) -> str:
+    """Proxy to an external llama-server (GGUF) instance."""
+    default_url = os.environ.get("LLAMA_CPP_URL", _LLAMA_CPP_URL)
+    url = _resolve_proxy_url("llamacpp", default_url)
     payload = {
         "prompt": prompt,
         "max_tokens": max_new_tokens,
         "temperature": 0.7,
         "stop": ["<|doc_end|>", "<|sel_start|>"],
     }
-    resp = requests.post(url, json=payload, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _post_json_limited(url, payload)
     return data.get("choices", [{}])[0].get("text", "")
 
 
 def _run_lmstudio_proxy(messages: list[dict], max_new_tokens: int = 128) -> str:
     """Proxy to an LM Studio server (OpenAI-compatible API)."""
-    import requests
-
-    url = os.environ.get("LMSTUDIO_URL", _LMSTUDIO_URL)
+    default_url = os.environ.get("LMSTUDIO_URL", _LMSTUDIO_URL)
+    url = _resolve_proxy_url("lmstudio", default_url)
     payload = {
         "messages": messages,
         "max_tokens": max_new_tokens,
         "temperature": 0.7,
         "stream": False,
     }
-    resp = requests.post(f"{url}/chat/completions", json=payload, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _post_json_limited(f"{url}/chat/completions", payload)
     return data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
 
@@ -1204,6 +1262,10 @@ class ProfileSelectRequest(BaseModel):
     profile_id: str
     endpoint_url: str | None = None
     model_name: str | None = None
+    allow_remote_egress: bool = False
+
+
+_SUPPORTED_PROFILE_BACKENDS = frozenset({"pytorch", "llamacpp", "lmstudio"})
 
 
 @app.get("/api/models", response_model=dict[str, Any])
@@ -1220,11 +1282,28 @@ async def api_list_models() -> dict[str, Any]:
 async def api_select_model(req: ProfileSelectRequest) -> dict[str, Any]:
     """Switch active model profile live."""
     router = _get_model_router()
-    result = router.select_profile(
-        profile_id=req.profile_id,
-        endpoint_url=req.endpoint_url,
-        model_name=req.model_name,
-    )
+    profile = router.get_profile(req.profile_id)
+    if profile is None:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown profile: {req.profile_id}"
+        )
+    if profile.get("backend") not in _SUPPORTED_PROFILE_BACKENDS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported runtime switch for backend "
+                f"'{profile.get('backend')}'"
+            ),
+        )
+    try:
+        result = router.select_profile(
+            profile_id=req.profile_id,
+            endpoint_url=req.endpoint_url,
+            model_name=req.model_name,
+            allow_remote_egress=req.allow_remote_egress,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {**result, "active_profile": router.get_active_profile()}
 
 
@@ -1233,7 +1312,10 @@ async def api_generate_arc_bundle(req: dict[str, Any] | None = None) -> dict[str
     """Generate Intel Arc A750 deployment bundle (launch script + manifest)."""
     router = _get_model_router()
     export_dir = req.get("export_dir", "exports") if req else "exports"
-    return router.generate_arc_a750_bundle(export_dir)
+    try:
+        return router.generate_arc_a750_bundle(export_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

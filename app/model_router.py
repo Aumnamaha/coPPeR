@@ -15,10 +15,97 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def validate_endpoint_url(
+    url: str,
+    *,
+    allow_remote_egress: bool = False,
+) -> str:
+    """Validate a model endpoint URL against SSRF and consent rules.
+
+    Allows ``http``/``https`` only, rejects userinfo, allows loopback hosts by
+    default, and rejects remote/LAN/cloud hosts unless the host is explicitly
+    allowlisted via ``COPPER_ALLOWED_REMOTE_ENDPOINTS`` AND the caller grants
+    explicit remote-egress consent.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("endpoint_url is empty")
+    candidate = url.strip()
+    if any(ch in candidate for ch in ("\r", "\n", "\t", " ")):
+        raise ValueError("endpoint_url contains whitespace or control characters")
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("endpoint_url must use http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("endpoint_url must not include userinfo")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("endpoint_url is missing a host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("endpoint_url has an invalid port") from exc
+    normalized = candidate.rstrip("/")
+    if host in _LOOPBACK_HOSTS:
+        return normalized
+    if not allow_remote_egress:
+        raise ValueError(
+            "remote endpoint requires explicit user consent "
+            "(allow_remote_egress=True)"
+        )
+    allowlist_raw = os.environ.get("COPPER_ALLOWED_REMOTE_ENDPOINTS", "")
+    allowlist = {
+        entry.strip().lower().rstrip("/")
+        for entry in allowlist_raw.split(",")
+        if entry.strip()
+    }
+    hostport = f"{host}:{port}" if port else host
+    lower_url = normalized.lower()
+    allowlisted = any(
+        lower_url == entry
+        or lower_url.startswith(entry + "/")
+        or host == entry
+        or hostport == entry
+        for entry in allowlist
+    )
+    if not allowlisted:
+        raise ValueError("remote endpoint host is not allowlisted")
+    return normalized
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically in the same directory (tempfile + fsync + replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _ps_single_quote(value: str) -> str:
+    """Escape a PowerShell single-quoted literal by doubling single quotes."""
+    return "'" + value.replace("'", "''") + "'"
 
 # ---------------------------------------------------------------------------
 # Constants & Defaults
@@ -111,6 +198,7 @@ class ModelRouter:
         self.config_dir = Path(config_dir).resolve()
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self._config_path = self.config_dir / "model_profiles.json"
+        self._lock = threading.RLock()
         self._state = self._load_state()
 
     # ------------------------------------------------------------------
@@ -140,15 +228,16 @@ class ModelRouter:
         return state
 
     def _save_state(self, state: ModelRouterState | None = None) -> None:
-        """Persist current state to disk."""
-        if state is None:
-            state = self._state
-        data = {
-            "profiles": state.profiles,
-            "active_profile_id": state.active_profile_id,
-            "updated_at": datetime.now(UTC).isoformat(),
-        }
-        self._config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        """Persist current state atomically under a thread lock."""
+        with self._lock:
+            if state is None:
+                state = self._state
+            data = {
+                "profiles": state.profiles,
+                "active_profile_id": state.active_profile_id,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            _atomic_write_text(self._config_path, json.dumps(data, indent=2))
 
     # ------------------------------------------------------------------
     # Profile CRUD
@@ -173,29 +262,41 @@ class ModelRouter:
         profile_id: str,
         endpoint_url: str | None = None,
         model_name: str | None = None,
+        allow_remote_egress: bool = False,
     ) -> dict[str, Any]:
-        """Switch active profile and optionally override URL/model."""
-        found = False
-        for p in self._state.profiles:
-            if p["profile_id"] == profile_id:
-                p.setdefault("active", False)
-                if endpoint_url is not None:
-                    p["endpoint_url"] = endpoint_url
-                if model_name is not None:
-                    p["model_name"] = model_name
-                self._state.active_profile_id = profile_id
-                found = True
-                break
+        """Switch active profile, validating URL/consent before persisting."""
+        with self._lock:
+            target: dict[str, Any] | None = None
+            for p in self._state.profiles:
+                if p["profile_id"] == profile_id:
+                    target = p
+                    break
+            if target is None:
+                raise ValueError(f"Unknown profile: {profile_id}")
 
-        if not found:
-            raise ValueError(f"Unknown profile: {profile_id}")
+            effective_url = (
+                endpoint_url
+                if endpoint_url is not None
+                else str(target.get("endpoint_url") or "")
+            )
+            normalized_url = ""
+            if effective_url:
+                normalized_url = validate_endpoint_url(
+                    effective_url, allow_remote_egress=allow_remote_egress
+                )
 
-        # Deactivate all others
-        for p in self._state.profiles:
-            p["active"] = p.get("profile_id") == profile_id
+            target.setdefault("active", False)
+            target["endpoint_url"] = normalized_url
+            if model_name is not None:
+                target["model_name"] = model_name
+            target["allow_remote_egress"] = bool(allow_remote_egress)
+            self._state.active_profile_id = profile_id
 
-        self._save_state()
-        return {"success": True, "profile_id": profile_id}
+            for p in self._state.profiles:
+                p["active"] = p.get("profile_id") == profile_id
+
+            self._save_state()
+            return {"success": True, "profile_id": profile_id}
 
     def get_profile(self, profile_id: str) -> dict[str, Any] | None:
         """Return a single profile by ID."""
@@ -220,7 +321,21 @@ class ModelRouter:
         Verifies SHA256 of exports/copper-1b-q8_0.gguf when present.
         """
 
-        export_path = Path(export_dir) / "copper-1b-q8_0.gguf"
+        try:
+            from .document_protocol import (
+                UnsafePathError,
+                validate_workspace_path,
+            )
+        except ImportError:  # imported as a top-level module
+            from document_protocol import (  # type: ignore[no-redef]
+                UnsafePathError,
+                validate_workspace_path,
+            )
+        try:
+            export_root = validate_workspace_path(export_dir, label="export_dir")
+        except UnsafePathError as exc:
+            raise ValueError(str(exc)) from exc
+        export_path = export_root / "copper-1b-q8_0.gguf"
         gguf_hash: str | None = None
 
         if export_path.exists():
@@ -231,20 +346,25 @@ class ModelRouter:
             gguf_hash = sha256.hexdigest()
 
         bundle_dir = self.config_dir
+        workspace_app_path = Path(__file__).resolve().parent / "workspace_app.py"
+        quoted_model = _ps_single_quote(str(export_path))
+        quoted_workspace = _ps_single_quote(str(workspace_app_path))
+        safe_comment_path = str(export_path).replace("\r", " ").replace("\n", " ")
         launch_script = (
             "#!/usr/bin/env pwsh\n"
             "# coPPeR Intel Arc A750 Launcher (auto-generated)\n"
-            f"# GGUF: {export_path}\n"
+            f"# GGUF: {safe_comment_path}\n"
             f'# SHA256: {gguf_hash or "N/A"}\n'
             "\n"
             'Write-Host "[coPPeR] Starting llama-server for Arc A750..." -ForegroundColor Cyan\n'
             '$env:COPPER_BACKEND = "llamacpp"\n'
-            f'$env:LLAMA_CPP_URL = "http://127.0.0.1:8080/v1"\n'
+            '$env:LLAMA_CPP_URL = "http://127.0.0.1:8080/v1"\n'
             "\n"
             "# Start llama-server in background\n"
-            f"start-process -WindowStyle Hidden python -ArgumentList "
-            '"-m", "llama_cpp.server", "--model", "{export_path}", '
-            '"--host", "127.0.0.1", "--port", "8080"\n'
+            f"$modelPath = {quoted_model}\n"
+            "Start-Process -WindowStyle Hidden -FilePath 'python' -ArgumentList "
+            "@('-m', 'llama_cpp.server', '--model', $modelPath, "
+            "'--host', '127.0.0.1', '--port', '8080')\n"
             "\n"
             "# Wait for server to be ready\n"
             "$max_wait = 30\n"
@@ -255,7 +375,8 @@ class ModelRouter:
             "}\n"
             "\n"
             "# Launch coPPeR workspace\n"
-            f'start-process python -ArgumentList "{Path(__file__).parent.parent / "workspace_app.py"}"\n'
+            f"$workspaceApp = {quoted_workspace}\n"
+            "Start-Process -FilePath 'python' -ArgumentList @($workspaceApp)\n"
             'Write-Host "[coPPeR] Workspace launched." -ForegroundColor Green\n'
         )
 
@@ -271,10 +392,8 @@ class ModelRouter:
         launch_path = bundle_dir / "arc_a750_launch.ps1"
         manifest_path = bundle_dir / "manifest.json"
 
-        with open(launch_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(launch_script)
-        with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(manifest, f, indent=2)
+        _atomic_write_text(launch_path, launch_script)
+        _atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
 
         return {
             "success": True,
