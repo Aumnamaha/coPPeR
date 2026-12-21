@@ -25,6 +25,9 @@ pub struct AppState {
     pub documents_dir: PathBuf,
     /// Root of the parent `coPPeR` repository (contains `exports/`, `app/`).
     pub repo_root: PathBuf,
+    /// Per-launch CSPRNG session token shared with the Python backend via
+    /// `COPPER_SESSION_TOKEN` and sent as `X-coPPeR-Token` on API calls.
+    pub session_token: String,
 }
 
 impl AppState {
@@ -48,12 +51,19 @@ impl AppState {
             .map_err(|e| format!("cannot init model tables: {e}"))?;
         rag_protocol::init_rag_tables(&conn).map_err(|e| format!("cannot init RAG tables: {e}"))?;
 
+        let session_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+
         Ok(Self {
             db: Mutex::new(conn),
             data_dir,
             models_dir,
             documents_dir,
             repo_root,
+            session_token,
         })
     }
 }

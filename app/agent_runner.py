@@ -357,7 +357,10 @@ class MultiAgentWorkRunner:
             )
 
         # Persist to ArtifactStore
-        from artifact_store import DEFAULT_BASE_DIR, ArtifactStore
+        try:
+            from .artifact_store import DEFAULT_BASE_DIR, ArtifactStore
+        except ImportError:  # imported as a top-level module
+            from artifact_store import DEFAULT_BASE_DIR, ArtifactStore
 
         base_dir = os.environ.get(
             "COPPER_WORKSPACE_DIR",

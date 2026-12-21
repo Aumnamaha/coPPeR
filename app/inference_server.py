@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
@@ -31,6 +31,15 @@ for p in [_project_root, _sys_path_src]:
         sys.path.insert(0, p)
 
 from app.document_protocol import apply_safe_edit, inspect_document
+from app.local_auth import (
+    HEALTH_PAYLOAD,
+    UI_NONCE_HEADER,
+    consume_ui_nonce,
+    get_session_token,
+    http_paste_enabled,
+    install_local_auth_middleware,
+    issue_ui_nonce,
+)
 from data_schemas import EDITOR_TOOLS_SPEC, validate_teacher_output
 from tokenizer_wrapper import CopperTokenizer
 
@@ -658,19 +667,13 @@ app = FastAPI(
         "Binds to 127.0.0.1:8088."
     ),
 )
+install_local_auth_middleware(app)
 
 
 @app.get("/health")
-async def health() -> dict[str, Any]:
-    """Health check endpoint with backend metadata."""
-    available = _detect_available_backends()
-    return {
-        "status": "ok",
-        "backend_mode": _backend_mode,
-        "available_backends": available,
-        "configured_backend": _COPPER_BACKEND,
-        "EDITOR_TOOLS_SPEC": EDITOR_TOOLS_SPEC,
-    }
+async def health() -> dict[str, str]:
+    """Unauthenticated health check with non-sensitive metadata only."""
+    return dict(HEALTH_PAYLOAD)
 
 
 @app.post("/v1/edit-span", response_model=EditSpanResponse)
@@ -910,8 +913,13 @@ async def serve_workspace_index() -> Any:
     """Serve the main workspace HTML page."""
     from fastapi.responses import Response
 
-    html = _read_workspace_file("index.html")
-    return Response(content=html, media_type="text/html; charset=utf-8")
+    html = _read_workspace_file("index.html").decode("utf-8")
+    html = html.replace("__COPPER_SESSION_TOKEN__", get_session_token())
+    return Response(
+        content=html.encode("utf-8"),
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/workspace/styles.css")
@@ -939,8 +947,10 @@ async def api_capture() -> dict[str, Any]:
     Returns JSON with `selection` text and `charCount`.
     """
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from editor_bridge import capture_highlighted_selection
+        try:
+            from .editor_bridge import capture_highlighted_selection
+        except ImportError:  # imported as a top-level module
+            from editor_bridge import capture_highlighted_selection
 
         result = capture_highlighted_selection()
         selection_text = result.get("wrapped_document", "")
@@ -953,19 +963,37 @@ async def api_capture() -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"Capture failed: {exc}") from exc
 
 
+@app.get("/api/workspace/apply-nonce")
+async def api_workspace_apply_nonce() -> dict[str, str]:
+    """Issue a short-lived UI nonce when HTTP paste is explicitly enabled."""
+    if not http_paste_enabled():
+        raise HTTPException(status_code=403, detail="HTTP paste is disabled")
+    return {"nonce": issue_ui_nonce()}
+
+
 @app.post("/api/workspace/apply")
-async def api_apply(req: dict[str, str]) -> dict[str, Any]:
+async def api_apply(req: dict[str, str], request: Request) -> dict[str, Any]:
     """Apply edited text to the active editor window.
 
-    Accepts JSON body `{\"text\": \"...\"}`.
+    Accepts JSON body `{\"text\": \"...\"}`.  Disabled by default; requires
+    ``COPPER_ENABLE_HTTP_PASTE=1`` and a valid short-lived UI nonce.
     """
+    if not http_paste_enabled():
+        raise HTTPException(
+            status_code=403, detail="HTTP paste is disabled; use the native bridge"
+        )
+    nonce = request.headers.get(UI_NONCE_HEADER, "")
+    if not consume_ui_nonce(nonce):
+        raise HTTPException(status_code=403, detail="missing or expired UI nonce")
     try:
         text = req.get("text", "")
         if not text:
             raise HTTPException(status_code=400, detail="Missing 'text' field")
 
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from editor_bridge import apply_selection_replacement
+        try:
+            from .editor_bridge import apply_selection_replacement
+        except ImportError:  # imported as a top-level module
+            from editor_bridge import apply_selection_replacement
 
         ok = apply_selection_replacement(text)
         return {"success": bool(ok)}
@@ -987,7 +1015,10 @@ def _get_artifact_store() -> Any:
     """Lazy-load the ArtifactStore singleton."""
     global _artifact_store
     if _artifact_store is None:
-        from artifact_store import DEFAULT_BASE_DIR, ArtifactStore
+        try:
+            from .artifact_store import DEFAULT_BASE_DIR, ArtifactStore
+        except ImportError:  # imported as a top-level module
+            from artifact_store import DEFAULT_BASE_DIR, ArtifactStore
 
         base_dir = os.environ.get(
             "COPPER_WORKSPACE_DIR",
@@ -1067,7 +1098,10 @@ def _get_agent_runner() -> Any:
     """Lazy-load the MultiAgentWorkRunner singleton."""
     global _agent_runner
     if _agent_runner is None:
-        from agent_runner import MultiAgentWorkRunner
+        try:
+            from .agent_runner import MultiAgentWorkRunner
+        except ImportError:  # imported as a top-level module
+            from agent_runner import MultiAgentWorkRunner
 
         _agent_runner = MultiAgentWorkRunner()
     return _agent_runner
@@ -1150,7 +1184,10 @@ def _get_model_router() -> Any:
     """Lazy-load the ModelRouter singleton."""
     global _model_router
     if _model_router is None:
-        from .model_router import get_model_router
+        try:
+            from .model_router import get_model_router
+        except ImportError:  # imported as a top-level module
+            from model_router import get_model_router
 
         _model_router = get_model_router()
     return _model_router

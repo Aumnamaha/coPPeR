@@ -10,6 +10,7 @@ edit, and applies it in-place.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import threading
 import tkinter as tk
@@ -302,6 +303,10 @@ class CopperOverlay:
             resp = requests.post(
                 f"{SERVER_URL}/v1/edit-span",
                 json=payload,
+                headers={
+                    "X-coPPeR-Token": os.environ.get("COPPER_SESSION_TOKEN", ""),
+                    "Content-Type": "application/json",
+                },
                 timeout=30,
             )
             if resp.status_code != 200:

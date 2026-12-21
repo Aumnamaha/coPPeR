@@ -543,8 +543,12 @@ pub fn spawn_llama_cpp_server(
 /// --host 127.0.0.1 --port 8000`) from the repository root. The Document
 /// Protocol app exposes no `/health` route, so readiness means ANY HTTP
 /// answer arriving on :8000.
-pub fn spawn_python_backend(backend: &PythonBackend) -> Result<BackendStartReport, String> {
+pub fn spawn_python_backend(
+    backend: &PythonBackend,
+    session_token: &str,
+) -> Result<BackendStartReport, String> {
     let mut cmd = Command::new(&backend.python);
+    cmd.env("COPPER_SESSION_TOKEN", session_token);
     cmd.arg("-m")
         .arg("uvicorn")
         .arg(&backend.uvicorn_app)
@@ -677,7 +681,7 @@ pub fn start_local_backend_with_state(state: &AppState) -> Result<BackendStartRe
         if port_responds(PROTOCOL_PORT) {
             protocol = "already_online".to_string();
         } else {
-            match spawn_python_backend(&backend) {
+            match spawn_python_backend(&backend, &state.session_token) {
                 Ok(report) => {
                     protocol = "started".to_string();
                     commands.push(report.command);

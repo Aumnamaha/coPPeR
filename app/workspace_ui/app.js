@@ -8,6 +8,26 @@
 (function () {
   "use strict";
 
+  // ---- Session auth helper (localhost token injected by the server/bridge) ----
+  var _nativeFetch = window.fetch.bind(window);
+  function getSessionToken() {
+    var appEl = document.getElementById("app");
+    var injected = appEl ? appEl.getAttribute("data-session-token") : "";
+    if (injected && injected.indexOf("__COPPER_") !== 0) return injected;
+    return window.__COPPER_SESSION_TOKEN__ || "";
+  }
+  function apiFetch(url, options) {
+    var opts = Object.assign({}, options || {});
+    var headers = Object.assign({}, opts.headers || {});
+    var token = getSessionToken();
+    if (token) headers["X-coPPeR-Token"] = token;
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = headers["Content-Type"] || "application/json";
+    }
+    opts.headers = headers;
+    return _nativeFetch(url, opts);
+  }
+
   // ---- State ----
   let currentModel = "copper-1b-local";
   let sessionId = Date.now();
@@ -83,7 +103,7 @@
 
   async function loadModelProfiles() {
     try {
-      var resp = await fetch("/api/models");
+      var resp = await apiFetch("/api/models");
       if (!resp.ok) throw new Error("Failed to load models");
       var data = await resp.json();
       _modelProfiles = data.profiles || [];
@@ -131,7 +151,7 @@
 
   async function selectModelProfile(profileId, endpointUrl, modelName) {
     try {
-      var resp = await fetch("/api/models/select", {
+      var resp = await apiFetch("/api/models/select", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ profile_id: profileId, endpoint_url: endpointUrl || null, model_name: modelName || null })
@@ -295,7 +315,7 @@
     var citations = [];
 
     try {
-      var resp = await fetch("/v1/chat/completions", {
+      var resp = await apiFetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -394,11 +414,20 @@
 
     if (window.WorkspaceBridge && typeof window.WorkspaceBridge.applyToActiveWindow === "function") {
       window.WorkspaceBridge.applyToActiveWindow(text);
-    } else {
-      fetch("/api/workspace/apply", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: text })
-      }).catch(function () {});
+    } else if (getSessionToken()) {
+      apiFetch("/api/workspace/apply-nonce")
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP paste disabled");
+          return r.json();
+        })
+        .then(function (data) {
+          return apiFetch("/api/workspace/apply", {
+            method: "POST",
+            headers: { "X-coPPeR-UI-Nonce": data.nonce },
+            body: JSON.stringify({ text: text })
+          });
+        })
+        .catch(function () {});
     }
   });
 
@@ -409,7 +438,7 @@
     if (window.WorkspaceBridge && typeof window.WorkspaceBridge.loadFile === "function") {
       window.WorkspaceBridge.loadFile();
     } else {
-      fetch("/api/workspace/capture", { method: "POST" })
+      apiFetch("/api/workspace/capture", { method: "POST" })
         .then(function (r) { return r.json(); })
         .then(function (data) { showContextChip("📄 " + data.filename || "Document", data.content); });
     }
@@ -422,7 +451,7 @@
     if (window.WorkspaceBridge && typeof window.WorkspaceBridge.captureSelection === "function") {
       window.WorkspaceBridge.captureSelection();
     } else {
-      fetch("/api/workspace/capture", { method: "POST" })
+      apiFetch("/api/workspace/capture", { method: "POST" })
         .then(function (r) { return r.json(); })
         .then(function (data) {
           var label = data.selection ? data.selection.substring(0, 40) + (data.selection.length > 40 ? "…" : "") : "Active Selection";
@@ -508,7 +537,7 @@
 
   async function loadArtifactsList() {
     try {
-      var resp = await fetch("/api/artifacts");
+      var resp = await apiFetch("/api/artifacts");
       if (!resp.ok) return;
       var data = await resp.json();
       notesList.innerHTML = "";
@@ -545,7 +574,7 @@
 
   async function loadArtifact(slug) {
     try {
-      var resp = await fetch("/api/artifacts/" + slug);
+      var resp = await apiFetch("/api/artifacts/" + slug);
       if (!resp.ok) return;
       var data = await resp.json();
       currentArtifactSlug = data.slug || slug;
@@ -601,7 +630,7 @@
 
   async function deleteArtifact(slug, el) {
     try {
-      var resp = await fetch("/api/artifacts/" + slug, { method: "DELETE" });
+      var resp = await apiFetch("/api/artifacts/" + slug, { method: "DELETE" });
       if (resp.ok) {
         el.remove();
         loadArtifactsList();
@@ -623,7 +652,7 @@
     }
 
     try {
-      var resp = await fetch("/api/artifacts", {
+      var resp = await apiFetch("/api/artifacts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: title, content: content, type: type, slug: slug })
@@ -771,7 +800,7 @@
   async function saveCurrentArtifact() {
     if (!currentArtifactSlug) return;
     try {
-      await fetch("/api/artifacts", {
+      await apiFetch("/api/artifacts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: document.getElementById("doc-title").textContent, content: currentArtifactContent, type: currentArtifactType, slug: currentArtifactSlug })
@@ -791,7 +820,7 @@
     var title = document.getElementById("doc-title").textContent || "Untitled";
     if (!currentArtifactContent) return;
     try {
-      var resp = await fetch("/api/artifacts/export-docx", {
+      var resp = await apiFetch("/api/artifacts/export-docx", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: title, content: currentArtifactContent })
@@ -952,7 +981,7 @@
     document.getElementById('job-info-bar').classList.remove('hidden');
 
     // Initial fetch
-    fetch('/api/work/jobs/' + jobId)
+    apiFetch('/api/work/jobs/' + jobId)
       .then(function(r) { return r.json(); })
       .then(function(data) {
         updateAgentCards(data.agents || {});
@@ -968,7 +997,7 @@
 
     // Poll every 1.5 seconds while awaiting approval
     _pollInterval = setInterval(function() {
-      fetch('/api/work/jobs/' + jobId)
+      apiFetch('/api/work/jobs/' + jobId)
         .then(function(r) { return r.json(); })
         .then(function(data) {
           updateAgentCards(data.agents || {});
@@ -986,7 +1015,7 @@
 
   function sendToWork(content, instruction) {
     if (!content || !instruction) return;
-    fetch('/api/work/jobs', {
+    apiFetch('/api/work/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Multi-Agent Work', content: content, instruction: instruction })
@@ -1027,7 +1056,7 @@
     var btnApprove = document.getElementById('btn-approve-artifact');
     if (btnApprove && _currentJobId) {
       btnApprove.addEventListener('click', function() {
-        fetch('/api/work/jobs/' + _currentJobId + '/approve', { method: 'POST' })
+        apiFetch('/api/work/jobs/' + _currentJobId + '/approve', { method: 'POST' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
             if (data.success) {
@@ -1041,7 +1070,7 @@
     var btnReject = document.getElementById('btn-reject-job');
     if (btnReject && _currentJobId) {
       btnReject.addEventListener('click', function() {
-        fetch('/api/work/jobs/' + _currentJobId + '/reject', { method: 'POST' })
+        apiFetch('/api/work/jobs/' + _currentJobId + '/reject', { method: 'POST' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
             if (data.success) {

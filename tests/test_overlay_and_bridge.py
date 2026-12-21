@@ -336,7 +336,7 @@ class TestOverlayServerIntegration:
         assert len(body["detail"]) > 10
 
     def test_health_endpoint_returns_tools_spec(self):
-        """GET /health returns EDITOR_TOOLS_SPEC and backend status."""
+        """GET /health returns non-sensitive metadata only."""
         from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
@@ -345,15 +345,14 @@ class TestOverlayServerIntegration:
         resp = client.get("/health", timeout=5)
         assert resp.status_code == 200
         body = resp.json()
-        assert body["status"] == "ok"
-        assert "EDITOR_TOOLS_SPEC" in body
+        assert body == {"status": "ok", "app": "copper", "version": "0.1.3"}
 
 
 class TestHealthEndpointBackendMetadata:
     """Verify GET /health returns backend metadata."""
 
     def test_health_returns_available_backends(self):
-        """GET /health includes available_backends and configured_backend keys."""
+        """GET /health hides backend internals (no available_backends key)."""
         from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
@@ -362,11 +361,9 @@ class TestHealthEndpointBackendMetadata:
         resp = client.get("/health", timeout=5)
         assert resp.status_code == 200
         body = resp.json()
-        assert "available_backends" in body
-        assert isinstance(body["available_backends"], list)
-        assert len(body["available_backends"]) > 0
-        assert "configured_backend" in body
-        assert isinstance(body["configured_backend"], str)
+        assert "available_backends" not in body
+        assert "backend_mode" not in body
+        assert body["app"] == "copper"
 
     def test_health_status_is_ok(self):
         """Health endpoint always returns status=ok when FastAPI is running."""

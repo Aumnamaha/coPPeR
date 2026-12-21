@@ -657,6 +657,7 @@ pub fn apply_edit_local(
 pub async fn backend_apply_edit(
     client: &reqwest::Client,
     base_url: &str,
+    session_token: &str,
     file_name: &str,
     content: &str,
     old_text: &str,
@@ -673,6 +674,7 @@ pub async fn backend_apply_edit(
             "{}/api/protocol/apply",
             base_url.trim_end_matches('/')
         ))
+        .header("X-coPPeR-Token", session_token)
         .json(&body)
         .send()
         .await
@@ -696,6 +698,7 @@ pub async fn backend_apply_edit(
 pub async fn backend_chat(
     client: &reqwest::Client,
     base_url: &str,
+    session_token: &str,
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
@@ -715,8 +718,13 @@ pub async fn backend_chat(
         "max_tokens": 512,
         "stream": false
     });
-    if let Ok(text) =
-        post_chat_completions(client, &format!("{base}/v1/chat/completions"), &openai_body).await
+    if let Ok(text) = post_chat_completions(
+        client,
+        &format!("{base}/v1/chat/completions"),
+        session_token,
+        &openai_body,
+    )
+    .await
     {
         return Ok(text);
     }
@@ -728,7 +736,9 @@ pub async fn backend_chat(
         "temperature": 0.2,
         "max_tokens": 512
     });
-    if let Ok(text) = post_native_chat(client, &format!("{base}/chat"), &native_body).await {
+    if let Ok(text) =
+        post_native_chat(client, &format!("{base}/chat"), session_token, &native_body).await
+    {
         return Ok(text);
     }
     // Protocol 2b: native coPPeR `/generate` (prompt-style payload).
@@ -738,8 +748,13 @@ pub async fn backend_chat(
         "temperature": 0.2,
         "max_tokens": 512
     });
-    post_native_chat(client, &format!("{base}/generate"), &generate_body)
-        .await
+    post_native_chat(
+        client,
+        &format!("{base}/generate"),
+        session_token,
+        &generate_body,
+    )
+    .await
         .map_err(|e| format!("no chat endpoint answered on {base}: {e}"))
 }
 
@@ -749,10 +764,12 @@ pub async fn backend_chat(
 async fn post_chat_completions(
     client: &reqwest::Client,
     url: &str,
+    session_token: &str,
     body: &serde_json::Value,
 ) -> Result<String, String> {
     let resp = client
         .post(url)
+        .header("X-coPPeR-Token", session_token)
         .json(body)
         .send()
         .await
@@ -777,10 +794,12 @@ async fn post_chat_completions(
 async fn post_native_chat(
     client: &reqwest::Client,
     url: &str,
+    session_token: &str,
     body: &serde_json::Value,
 ) -> Result<String, String> {
     let resp = client
         .post(url)
+        .header("X-coPPeR-Token", session_token)
         .json(body)
         .send()
         .await
@@ -911,6 +930,7 @@ pub async fn inspect_document(
         let body = serde_json::json!({ "file_name": doc.file_name, "content": content });
         let resp = client
             .post(format!("{base}/api/protocol/inspect"))
+            .header("X-coPPeR-Token", &state.session_token)
             .json(&body)
             .send()
             .await;
@@ -1060,7 +1080,16 @@ pub async fn chat_and_prepare_edit(
             let system_prompt = format!(
                 "You are coPPeR, a grounded document assistant. Answer strictly from the provided context. If the answer is not present, say NOT_FOUND. Context:\n{context}"
             );
-            match backend_chat(&client, &base, &model_name, &system_prompt, &message).await {
+            match backend_chat(
+                &client,
+                &base,
+                &state.session_token,
+                &model_name,
+                &system_prompt,
+                &message,
+            )
+            .await
+            {
                 Ok(text) => answer = text,
                 Err(_) => {
                     answer = extractive_answer(&snippets, proposed_edit.is_some(), protocol_online);
@@ -1158,6 +1187,7 @@ pub async fn confirm_apply_edit(
         match backend_apply_edit(
             &client,
             &base,
+            &state.session_token,
             &doc.file_name,
             &content,
             &old_text,

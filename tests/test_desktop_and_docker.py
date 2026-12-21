@@ -121,16 +121,11 @@ class TestInferenceServerEndpoints:
         self.client = TestClient(_app)
 
     def test_health_endpoint(self) -> None:
-        """GET /health should return status, backend_mode, EDITOR_TOOLS_SPEC."""
+        """GET /health returns only non-sensitive metadata."""
         resp = self.client.get("/health")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["status"] == "ok"
-        assert "backend_mode" in data
-        assert isinstance(data["EDITOR_TOOLS_SPEC"], dict)
-        # Should contain known tool names
-        tools_spec = data["EDITOR_TOOLS_SPEC"]
-        assert "replace_selection" in tools_spec
+        assert data == {"status": "ok", "app": "copper", "version": "0.1.3"}
 
     def test_edit_span_no_backend(self) -> None:
         """POST /v1/edit-span with no loaded backend should return 503."""

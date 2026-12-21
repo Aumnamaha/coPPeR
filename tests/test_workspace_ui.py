@@ -133,18 +133,37 @@ class TestWorkspaceAPI:
             assert "selection" in body
             assert "charCount" in body
 
+    def test_api_apply_disabled_by_default(self):
+        """POST /api/workspace/apply is disabled unless COPPER_ENABLE_HTTP_PASTE=1."""
+        from fastapi.testclient import TestClient
+
+        import app.inference_server as _inf_mod
+
+        client = TestClient(_inf_mod.app)
+        resp = client.post(
+            "/api/workspace/apply",
+            json={"text": "edited"},
+            timeout=5,
+        )
+        assert resp.status_code == 403
+
     def test_api_apply_returns_success(self, monkeypatch):
-        """POST /api/workspace/apply accepts text and returns success."""
+        """POST /api/workspace/apply works with flag + valid UI nonce."""
         from unittest.mock import patch
 
         import app.inference_server as _inf_mod
 
+        monkeypatch.setenv("COPPER_ENABLE_HTTP_PASTE", "1")
         with patch("app.editor_bridge.apply_selection_replacement", return_value=True):
             from fastapi.testclient import TestClient
 
             client = TestClient(_inf_mod.app)
+            nonce_resp = client.get("/api/workspace/apply-nonce")
+            assert nonce_resp.status_code == 200
+            nonce = nonce_resp.json()["nonce"]
             resp = client.post(
                 "/api/workspace/apply",
+                headers={"X-coPPeR-UI-Nonce": nonce},
                 json={"text": "This is the edited text."},
                 timeout=5,
             )
@@ -152,14 +171,21 @@ class TestWorkspaceAPI:
             body = resp.json()
             assert body.get("success") is True
 
-    def test_api_apply_rejects_empty_text(self):
+    def test_api_apply_rejects_empty_text(self, monkeypatch):
         """POST /api/workspace/apply returns 400 when text is missing."""
         from fastapi.testclient import TestClient
 
         import app.inference_server as _inf_mod
 
+        monkeypatch.setenv("COPPER_ENABLE_HTTP_PASTE", "1")
         client = TestClient(_inf_mod.app)
-        resp = client.post("/api/workspace/apply", json={}, timeout=5)
+        nonce = client.get("/api/workspace/apply-nonce").json()["nonce"]
+        resp = client.post(
+            "/api/workspace/apply",
+            headers={"X-coPPeR-UI-Nonce": nonce},
+            json={},
+            timeout=5,
+        )
         assert resp.status_code == 400
 
 

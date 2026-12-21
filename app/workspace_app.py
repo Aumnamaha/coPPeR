@@ -237,8 +237,15 @@ if _HAS_FASTAPI:
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
         from app.document_protocol import apply_safe_edit, inspect_document
+        from app.local_auth import HEALTH_PAYLOAD, install_local_auth_middleware
 
         protocol_app = FastAPI(title="coPPeR 5-Rule Document Protocol")
+        install_local_auth_middleware(protocol_app)
+
+        @protocol_app.get("/health")
+        async def protocol_health() -> dict[str, str]:
+            """Unauthenticated health check with non-sensitive metadata only."""
+            return dict(HEALTH_PAYLOAD)
 
         @protocol_app.post("/api/protocol/inspect", response_model=dict[str, Any])
         async def protocol_inspect(req: ProtocolInspectRequest) -> dict[str, Any]:
@@ -348,6 +355,9 @@ def _register_hotkey() -> None:
 
 _BRIDGE_JS = """
 <script>
+window.__COPPER_SESSION_TOKEN__ = __COPPER_SESSION_TOKEN__;
+var _appRoot = document.getElementById('app');
+if (_appRoot) _appRoot.setAttribute('data-session-token', window.__COPPER_SESSION_TOKEN__);
 window.WorkspaceBridge = window.WorkspaceBridge || {};
 var _bridgeMethods = ['captureSelection','applyToActiveWindow','loadFile','saveFile'];
 _bridgeMethods.forEach(function(method) {
@@ -430,6 +440,10 @@ def _ensure_backend_running(
 
     root_dir = str(Path(__file__).resolve().parent.parent)
     print(f"[coPPeR] Starting embedded backend on {host}:{port}...")
+    from app.local_auth import get_session_token
+
+    child_env = dict(os.environ)
+    child_env["COPPER_SESSION_TOKEN"] = get_session_token()
     proc = _sub.Popen(
         [
             sys.executable,
@@ -444,6 +458,7 @@ def _ensure_backend_running(
             "warning",
         ],
         cwd=root_dir,
+        env=child_env,
     )
 
     # Wait for /health to respond
@@ -506,7 +521,12 @@ def launch_native() -> None:
     # pywebview 6.x exposes window.events.loaded (not dom_ready).
     def _inject_bridge(window_obj):
         try:
-            window_obj.evaluate_js(_BRIDGE_JS)
+            from app.local_auth import get_session_token
+
+            bridge_js = _BRIDGE_JS.replace(
+                "__COPPER_SESSION_TOKEN__", json.dumps(get_session_token())
+            )
+            window_obj.evaluate_js(bridge_js)
         except Exception:  # noqa: S110, BLE001
             pass
 
