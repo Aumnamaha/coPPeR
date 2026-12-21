@@ -277,6 +277,12 @@ pub fn chunk_text(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> 
 /// Rule 2: dated backup path `<stem>_backup_<YYYY-MM-DD>.<ext>` in the same
 /// directory as the original file.
 pub fn prepare_backup_path(original: &Path, date: &str) -> PathBuf {
+    let parent = original.parent().unwrap_or_else(|| Path::new("."));
+    prepare_backup_path_in(parent, original, date)
+}
+
+/// Builds `<backup_dir>/<stem>_backup_<date>.<ext>` for a document.
+fn prepare_backup_path_in(backup_dir: &Path, original: &Path, date: &str) -> PathBuf {
     let stem = original
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -285,7 +291,7 @@ pub fn prepare_backup_path(original: &Path, date: &str) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    original.with_file_name(format!("{stem}_backup_{date}{ext}"))
+    backup_dir.join(format!("{stem}_backup_{date}{ext}"))
 }
 
 pub fn today_date() -> String {
@@ -745,6 +751,19 @@ pub fn apply_edit_local(
     old_text: &str,
     new_text: &str,
 ) -> Result<ApplyOutcome, String> {
+    apply_edit_local_in_dir(stored_path, file_name, old_text, new_text, None)
+}
+
+/// Same 5-rule apply as `apply_edit_local`, with an optional confined backup
+/// directory. IPC callers pass `<data_dir>/backups` so backups never land
+/// outside the configured data directory.
+pub fn apply_edit_local_in_dir(
+    stored_path: &Path,
+    file_name: &str,
+    old_text: &str,
+    new_text: &str,
+    backup_dir: Option<&Path>,
+) -> Result<ApplyOutcome, String> {
     if is_binary_protected(file_name) {
         return Ok(ApplyOutcome {
             ok: false,
@@ -764,7 +783,14 @@ pub fn apply_edit_local(
     let revised = apply_edit_to_text(&original, old_text, new_text)?;
 
     // Rule 2: dated backup before any modification.
-    let backup = prepare_backup_path(stored_path, &today_date());
+    let backup = match backup_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("rule-2: backup directory creation failed: {e}"))?;
+            prepare_backup_path_in(dir, stored_path, &today_date())
+        }
+        None => prepare_backup_path(stored_path, &today_date()),
+    };
     fs::write(&backup, original.as_bytes())
         .map_err(|e| format!("rule-2: backup creation failed: {e}"))?;
 
@@ -802,6 +828,36 @@ pub fn apply_edit_local(
 /* Python backend delegation                                           */
 /* ------------------------------------------------------------------ */
 
+/// Hard byte cap for AI/backend HTTP response bodies, checked before JSON
+/// parsing so a hostile or broken local service cannot exhaust memory.
+pub const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read and parse a JSON response body with an explicit byte cap. The
+/// Content-Length header is checked first, then the streamed body is bounded
+/// before `serde_json` parses it.
+async fn read_json_limited(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    if let Some(declared) = resp.content_length() {
+        if declared > limit as u64 {
+            return Err(format!("AI response exceeded {limit} byte limit"));
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response read error: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("AI response exceeded {limit} byte limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("response parse error: {e}"))
+}
+
 pub async fn backend_apply_edit(
     client: &reqwest::Client,
     base_url: &str,
@@ -830,7 +886,7 @@ pub async fn backend_apply_edit(
     if !resp.status().is_success() {
         return Err(format!("backend apply returned {}", resp.status()));
     }
-    resp.json::<serde_json::Value>()
+    read_json_limited(resp, MAX_AI_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("backend apply parse error: {e}"))
 }
@@ -935,8 +991,7 @@ async fn post_chat_completions(
     if !resp.status().is_success() {
         return Err(format!("chat completions returned {}", resp.status()));
     }
-    let json: serde_json::Value = resp
-        .json()
+    let json: serde_json::Value = read_json_limited(resp, MAX_AI_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("chat completions parse error: {e}"))?;
     json.pointer("/choices/0/message/content")
@@ -965,8 +1020,7 @@ async fn post_native_chat(
     if !resp.status().is_success() {
         return Err(format!("native backend returned {}", resp.status()));
     }
-    let json: serde_json::Value = resp
-        .json()
+    let json: serde_json::Value = read_json_limited(resp, MAX_AI_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("native backend parse error: {e}"))?;
     json.pointer("/choices/0/message/content")
@@ -1094,7 +1148,7 @@ pub async fn inspect_document(
             .await;
         if let Ok(resp) = resp {
             if resp.status().is_success() {
-                if let Ok(value) = resp.json::<serde_json::Value>().await {
+                if let Ok(value) = read_json_limited(resp, MAX_AI_RESPONSE_BYTES).await {
                     return Ok(ProtocolInspectResult {
                         file_name: value
                             .get("file_name")
@@ -1376,7 +1430,14 @@ pub async fn confirm_apply_edit(
             Err(_) => { /* fall through to deterministic Rust fallback */ }
         }
     }
-    apply_edit_local(&path, &doc.file_name, &old_text, &new_text)
+    let backup_dir = state.data_dir.join("backups");
+    apply_edit_local_in_dir(
+        &path,
+        &doc.file_name,
+        &old_text,
+        &new_text,
+        Some(&backup_dir),
+    )
 }
 
 /* ------------------------------------------------------------------ */

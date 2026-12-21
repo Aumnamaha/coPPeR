@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
+_LOCAL_DEFAULT_PORT = 8080
 
 
 def validate_endpoint_url(
@@ -33,10 +34,12 @@ def validate_endpoint_url(
 ) -> str:
     """Validate a model endpoint URL against SSRF and consent rules.
 
-    Allows ``http``/``https`` only, rejects userinfo, allows loopback hosts by
-    default, and rejects remote/LAN/cloud hosts unless the host is explicitly
-    allowlisted via ``COPPER_ALLOWED_REMOTE_ENDPOINTS`` AND the caller grants
-    explicit remote-egress consent.
+    Allows ``http``/``https`` only, rejects userinfo, and allows only the
+    default local llama-server loopback endpoint ``http://127.0.0.1:8080``
+    without consent. Other loopback ports and remote/LAN/cloud hosts are
+    rejected unless the endpoint is allowlisted via
+    ``COPPER_ALLOWED_REMOTE_ENDPOINTS`` AND the caller grants explicit
+    remote-egress consent.
     """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("endpoint_url is empty")
@@ -56,7 +59,11 @@ def validate_endpoint_url(
     except ValueError as exc:
         raise ValueError("endpoint_url has an invalid port") from exc
     normalized = candidate.rstrip("/")
-    if host in _LOOPBACK_HOSTS:
+    if (
+        parsed.scheme == "http"
+        and host == "127.0.0.1"
+        and port == _LOCAL_DEFAULT_PORT
+    ):
         return normalized
     if not allow_remote_egress:
         raise ValueError(
@@ -331,15 +338,20 @@ class ModelRouter:
         try:
             from .document_protocol import (
                 UnsafePathError,
-                validate_workspace_path,
+                get_data_dir,
+                validate_export_path,
             )
         except ImportError:  # imported as a top-level module
             from document_protocol import (  # type: ignore[no-redef]
                 UnsafePathError,
-                validate_workspace_path,
+                get_data_dir,
+                validate_export_path,
             )
+        export_target: str | Path = export_dir
+        if str(export_dir).replace("\\", "/").rstrip("/") == "exports":
+            export_target = get_data_dir() / "exports"
         try:
-            export_root = validate_workspace_path(export_dir, label="export_dir")
+            export_root = validate_export_path(export_target, label="export_dir")
         except UnsafePathError as exc:
             raise ValueError(str(exc)) from exc
         export_path = export_root / "copper-1b-q8_0.gguf"

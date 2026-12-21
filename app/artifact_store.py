@@ -285,15 +285,15 @@ class ArtifactStore:
         try:
             from .document_protocol import (
                 UnsafePathError,
-                validate_workspace_path,
+                validate_export_path,
             )
         except ImportError:  # imported as a top-level module
             from document_protocol import (  # type: ignore[no-redef]
                 UnsafePathError,
-                validate_workspace_path,
+                validate_export_path,
             )
         try:
-            out_path = validate_workspace_path(out_path, label="output_path")
+            out_path = validate_export_path(out_path, label="output_path")
         except UnsafePathError as exc:
             return {"error": str(exc)}
         try:

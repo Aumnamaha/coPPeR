@@ -84,12 +84,12 @@ class TestModelRouter:
         router = ModelRouter(config_dir=str(tmp_path))
         result = router.select_profile(
             "copper-1b-gguf",
-            endpoint_url="http://127.0.0.1:9999/v1",
+            endpoint_url="http://127.0.0.1:8080/v1/custom",
             model_name="my-model.gguf",
         )
         assert result["success"] is True
         active = router.get_active_profile()
-        assert active["endpoint_url"] == "http://127.0.0.1:9999/v1"
+        assert active["endpoint_url"] == "http://127.0.0.1:8080/v1/custom"
         assert active["model_name"] == "my-model.gguf"
 
     def test_select_unknown_profile_raises(self, tmp_path):
@@ -126,7 +126,7 @@ class TestModelRouter:
 
         router = ModelRouter(config_dir=str(tmp_path))
         result = router.generate_arc_a750_bundle(
-            export_dir=str(tmp_path / "exports_nonexistent")
+            export_dir=str(tmp_path / "exports" / "nonexistent")
         )
         assert result["success"] is True
         assert "bundle_dir" in result
@@ -210,12 +210,12 @@ class TestApiModelsEndpoints:
             "/api/models/select",
             json={
                 "profile_id": "copper-1b-gguf",
-                "endpoint_url": "http://127.0.0.1:9000/v1",
+                "endpoint_url": "http://127.0.0.1:8080/v1/custom",
             },
         )
         assert resp.status_code == 200
         data = resp.json()
-        assert data["active_profile"]["endpoint_url"] == "http://127.0.0.1:9000/v1"
+        assert data["active_profile"]["endpoint_url"] == "http://127.0.0.1:8080/v1/custom"
 
     def test_arc_bundle_endpoint(self, clean_workspace):
         resp = self.client.post(

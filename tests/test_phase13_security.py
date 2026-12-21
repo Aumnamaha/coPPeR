@@ -262,7 +262,7 @@ def test_model_router_no_consent_no_document_egress(tmp_path, monkeypatch):
 def test_arc_bundle_escapes_powershell_paths(tmp_path):
     from app.model_router import ModelRouter
 
-    evil_dir = tmp_path / "exports' ; Write-Host PWNED ; '"
+    evil_dir = tmp_path / "exports" / "bundle' ; Write-Host PWNED ; '"
     evil_dir.mkdir(parents=True)
     router = ModelRouter(config_dir=tmp_path / "bundle_cfg")
     result = router.generate_arc_a750_bundle(export_dir=str(evil_dir))

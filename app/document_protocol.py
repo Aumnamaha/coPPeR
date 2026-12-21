@@ -188,6 +188,47 @@ def validate_workspace_path(raw: str | Path, *, label: str = "path") -> Path:
     return resolved
 
 
+def get_data_dir() -> Path:
+    """Return the coPPeR data directory used to root backups/ and exports/.
+
+    Resolution order: ``COPPER_DATA_DIR``, ``COPPER_WORKSPACE_DIR``, the first
+    entry of ``COPPER_ALLOWED_WORKSPACE_ROOTS``, then the repository
+    ``workspace_notes`` folder.
+    """
+    raw = os.environ.get("COPPER_DATA_DIR", "").strip()
+    if not raw:
+        raw = os.environ.get("COPPER_WORKSPACE_DIR", "").strip()
+    if not raw:
+        allowed = os.environ.get("COPPER_ALLOWED_WORKSPACE_ROOTS", "").strip()
+        if allowed:
+            raw = allowed.split(os.pathsep)[0].strip()
+    if raw:
+        return _canonicalise_checked(raw, label="data_dir")
+    return (Path(__file__).resolve().parent.parent / "workspace_notes").resolve()
+
+
+def _validate_data_subpath(
+    raw: str | Path, subdir: str, *, label: str
+) -> Path:
+    root = _canonicalise_checked(get_data_dir() / subdir, label=f"{subdir} root")
+    resolved = _canonicalise_checked(raw, label=label)
+    if resolved != root and not _is_relative_to(resolved, root):
+        raise UnsafePathError(
+            f"{label} must stay inside {subdir}/ under the coPPeR data directory"
+        )
+    return resolved
+
+
+def validate_backup_dir(raw: str | Path) -> Path:
+    """Confine an explicit backup directory to ``<data_dir>/backups``."""
+    return _validate_data_subpath(raw, "backups", label="backup_dir")
+
+
+def validate_export_path(raw: str | Path, *, label: str = "output_path") -> Path:
+    """Confine an export file or directory to ``<data_dir>/exports``."""
+    return _validate_data_subpath(raw, "exports", label=label)
+
+
 # ---------------------------------------------------------------------------
 # Extension classification (Rule 3)
 # ---------------------------------------------------------------------------
@@ -464,9 +505,9 @@ def create_backup(
         raise FileNotFoundError(f"cannot back up missing file: {src}")
     day = date_str or date.today().isoformat()
     dest_dir = (
-        validate_workspace_path(backup_dir, label="backup_dir")
+        validate_backup_dir(backup_dir)
         if backup_dir is not None
-        else src.parent
+        else validate_backup_dir(get_data_dir() / "backups")
     )
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -712,7 +753,7 @@ def apply_safe_edit(
     """
     p = validate_workspace_path(path, label="document path")
     if backup_dir is not None:
-        backup_dir = validate_workspace_path(backup_dir, label="backup_dir")
+        backup_dir = validate_backup_dir(backup_dir)
     if mirror_dir is not None:
         mirror_dir = validate_workspace_path(mirror_dir, label="mirror_dir")
     report = inspect_document(p)

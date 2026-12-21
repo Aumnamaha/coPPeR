@@ -34,6 +34,7 @@ from app.document_protocol import (
     UnsafePathError,
     apply_safe_edit,
     inspect_document,
+    validate_export_path,
     validate_workspace_path,
 )
 from app.local_auth import (
@@ -584,6 +585,16 @@ def _post_json_limited(url: str, payload: dict[str, Any]) -> dict[str, Any]:
                 status_code=502, detail="proxy redirect refused"
             )
         resp.raise_for_status()
+        headers = getattr(resp, "headers", None) or {}
+        declared_length = headers.get("Content-Length") if hasattr(headers, "get") else None
+        if declared_length is not None:
+            try:
+                if int(declared_length) > _MAX_PROXY_RESPONSE_BYTES:
+                    raise HTTPException(
+                        status_code=502, detail="proxy response exceeded size limit"
+                    )
+            except (TypeError, ValueError):
+                pass
         body = bytearray()
         for chunk in resp.iter_content(chunk_size=8192):
             if not chunk:
@@ -1179,7 +1190,7 @@ async def api_export_docx(req: dict[str, Any]) -> dict[str, Any]:
     if not out_path:
         raise HTTPException(status_code=400, detail="Missing 'output_path' field")
     try:
-        validate_workspace_path(out_path, label="output_path")
+        validate_export_path(out_path, label="output_path")
     except UnsafePathError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

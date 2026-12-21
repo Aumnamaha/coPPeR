@@ -182,7 +182,7 @@ class TestArtifactStoreDocxExport:
     def test_export_to_docx_creates_valid_file(self, tmp_path: Path) -> None:
         """export_to_docx creates a valid .docx file that can be opened as ZIP."""
         md_text = "# Title\n\nSome paragraph text.\n\n## Subheading\n\n- Bullet one\n- Bullet two"
-        out = tmp_path / "output.docx"
+        out = tmp_path / "exports" / "output.docx"
         result = ArtifactStore.export_to_docx("Test Doc", md_text, str(out))
 
         assert result["success"] is True  # type: ignore[attr-defined]
@@ -192,7 +192,7 @@ class TestArtifactStoreDocxExport:
     def test_export_to_docx_is_valid_zip(self, tmp_path: Path) -> None:
         """DOCX files are ZIP archives — verify the file opens as a valid ZIP."""
         md_text = "# Hello\n\nWorld content here."
-        out = tmp_path / "test.docx"
+        out = tmp_path / "exports" / "test.docx"
         ArtifactStore.export_to_docx("Hello", md_text, str(out))
 
         assert zipfile.is_zipfile(str(out))
@@ -372,7 +372,7 @@ class TestApiExportDocx:
 
         _inf_mod._artifact_store = None
 
-        out_file = str(_store.base_dir / "export.docx")
+        out_file = str(_store.base_dir / "exports" / "export.docx")
         client = make_test_client(_inf_mod.app)
         resp = client.post(
             "/api/artifacts/export-docx",
@@ -460,7 +460,7 @@ class TestWorkspaceBridgeArtifacts:
         """WorkspaceBridge.export_docx() creates a valid .docx file."""
         from app.workspace_app import WorkspaceBridge
 
-        out_file = str(tmp_path / "bridge_notes" / "bridge_export.docx")
+        out_file = str(tmp_path / "exports" / "bridge_export.docx")
         bridge = WorkspaceBridge()
         result = bridge.export_docx(
             title="Bridge Export", content="# Hello\n\nWorld.", output_path=out_file

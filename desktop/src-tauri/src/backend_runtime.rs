@@ -451,6 +451,78 @@ fn python_has_llama_cpp(python: &Path) -> bool {
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// Returns the process-wide Windows Job Object handle configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, creating it on first use.
+///
+/// The handle is kept open for the lifetime of the desktop process. When the
+/// desktop process exits (normally or by crash), Windows closes the handle and
+/// terminates every child assigned to the job, so `llama-server.exe` never
+/// survives as an orphan. Non-Windows builds return `None`.
+#[cfg(target_os = "windows")]
+fn kill_on_close_job_handle() -> Option<windows::Win32::Foundation::HANDLE> {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+    let raw = *JOB_HANDLE.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return 0;
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if configured.is_err() {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return 0;
+        }
+        job.0 as usize
+    });
+    if raw == 0 {
+        None
+    } else {
+        Some(HANDLE(raw as *mut std::ffi::c_void))
+    }
+}
+
+/// Spawns a command in the kill-on-close Job Object on Windows. On other
+/// platforms this is a plain spawn.
+#[cfg(target_os = "windows")]
+fn spawn_in_kill_on_close_job(cmd: &mut Command) -> Result<std::process::Child, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+    let job = kill_on_close_job_handle()
+        .ok_or_else(|| "failed to create Windows job object for llama-server".to_string())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
+    let process = HANDLE(child.as_raw_handle() as *mut std::ffi::c_void);
+    if let Err(err) = unsafe { AssignProcessToJobObject(job, process) } {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "failed to assign llama-server to kill-on-close job object: {err}"
+        ));
+    }
+    Ok(child)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_in_kill_on_close_job(cmd: &mut Command) -> Result<std::process::Child, String> {
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn llama-server: {e}"))
+}
+
 /// Spawns the llama-server engine for a coPPeR GGUF model on `port`
 /// (:8001 beside the protocol server, or :8000 standalone) and polls
 /// `/health` + `/v1/models` until the runtime answers 200.
@@ -473,8 +545,7 @@ pub fn spawn_llama_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
+    spawn_in_kill_on_close_job(&mut cmd)?;
     let command = format!(
         "{} -m {} --host 127.0.0.1 --port {port} -c 8192 -ngl 99",
         llama_server.display(),
