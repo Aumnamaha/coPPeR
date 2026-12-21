@@ -30,7 +30,12 @@ for p in [_project_root, _sys_path_src]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from app.document_protocol import apply_safe_edit, inspect_document
+from app.document_protocol import (
+    UnsafePathError,
+    apply_safe_edit,
+    inspect_document,
+    validate_workspace_path,
+)
 from app.local_auth import (
     HEALTH_PAYLOAD,
     UI_NONCE_HEADER,
@@ -1261,7 +1266,10 @@ async def api_protocol_inspect(req: ProtocolInspectRequest) -> dict[str, Any]:
     Returns a structured report (editable, doc_type, headings, tables,
     sheets, formula_count, metadata). Works without a neural model.
     """
-    p = Path(req.path)
+    try:
+        p = validate_workspace_path(req.path, label="path")
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
     return _protocol_jsonable(inspect_document(p))
@@ -1277,16 +1285,22 @@ async def api_protocol_apply(req: ProtocolApplyRequest) -> dict[str, Any]:
     so clients can read the refusal reason cleanly; HTTP 400 is returned
     when the edit_spec is invalid.
     """
-    p = Path(req.path)
+    try:
+        p = validate_workspace_path(req.path, label="path")
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
-    result = apply_safe_edit(
-        p,
-        req.edit_spec,
-        backup_dir=req.backup_dir,
-        mirror_dir=req.mirror_dir,
-        allow_formula_overwrite=req.allow_formula_overwrite,
-    )
+    try:
+        result = apply_safe_edit(
+            p,
+            req.edit_spec,
+            backup_dir=req.backup_dir,
+            mirror_dir=req.mirror_dir,
+            allow_formula_overwrite=req.allow_formula_overwrite,
+        )
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     body = _protocol_jsonable(result)
     if result.status == "error":
         raise HTTPException(status_code=400, detail=body)

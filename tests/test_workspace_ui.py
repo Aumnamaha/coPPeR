@@ -242,15 +242,16 @@ class TestWorkspaceProtocolAPI:
         assert body["doc_type"] == "markdown"
         assert body["headings"] == ["Title", "Intro"]
 
-    def test_protocol_inspect_missing_file_returns_404(self):
-        """POST /api/protocol/inspect returns 404 for a nonexistent path."""
+    def test_protocol_inspect_missing_file_returns_404(self, tmp_path):
+        """POST /api/protocol/inspect returns 404 for a missing in-workspace path."""
         from fastapi.testclient import TestClient
 
         from app.workspace_app import app as ws_app
 
         client = TestClient(ws_app)
         resp = client.post(
-            "/api/protocol/inspect", json={"path": "/nonexistent/no_such_file.md"}
+            "/api/protocol/inspect",
+            json={"path": str(tmp_path / "no_such_file.md")},
         )
         assert resp.status_code == 404
 

@@ -18,7 +18,14 @@ from typing import Any
 
 DEFAULT_BASE_DIR = "workspace_notes"
 ARTIFACT_TYPES = ("note", "checklist", "table")
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _validate_slug(slug: str) -> str:
+    """Validate an artifact slug against the strict allowlist regex."""
+    if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug):
+        raise ValueError(f"invalid artifact slug: {slug!r}")
+    return slug
 
 
 def _make_slug(title: str) -> str:
@@ -27,14 +34,24 @@ def _make_slug(title: str) -> str:
     slug = re.sub(r"[^a-z0-9\s-]", "", slug)
     slug = re.sub(r"\s+", "-", slug)
     slug = re.sub(r"-+", "-", slug)
+    slug = slug.strip("-")[:64].rstrip("-_") or "untitled"
     if not _SLUG_RE.match(slug):
-        slug = "untitled-" + slug[:20]
+        slug = ("untitled-" + slug)[:64].rstrip("-_") or "untitled"
     return slug
 
 
+def _contained_path(base_dir: Path, filename: str) -> Path:
+    base = Path(base_dir).resolve()
+    candidate = (base / filename).resolve()
+    if not candidate.is_relative_to(base):
+        raise ValueError(f"artifact path escapes base directory: {filename!r}")
+    return candidate
+
+
 def _artifact_path(base_dir: Path, slug: str) -> Path:
-    """Return the .md file path for an artifact."""
-    return base_dir / f"{slug}.md"
+    """Return the .md file path for an artifact (validated + contained)."""
+    _validate_slug(slug)
+    return _contained_path(base_dir, f"{slug}.md")
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +87,8 @@ class ArtifactStore:
         )
 
     def _meta_path(self, slug: str) -> Path:
-        return self.base_dir / f"{slug}.meta.json"
+        _validate_slug(slug)
+        return _contained_path(self.base_dir, f"{slug}.meta.json")
 
     # ---- CRUD operations ----
 
@@ -86,7 +104,10 @@ class ArtifactStore:
                 slug = raw_stem[:-5]
             else:
                 slug = raw_stem
-            md_path = _artifact_path(self.base_dir, slug)
+            try:
+                md_path = _artifact_path(self.base_dir, slug)
+            except ValueError:
+                continue
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             size = md_path.stat().st_size if md_path.exists() else 0
             results.append(
@@ -102,7 +123,10 @@ class ArtifactStore:
 
     def get_note(self, slug: str) -> dict[str, Any] | None:
         """Load an artifact by slug. Returns {title, content, type} or None."""
-        md_path = _artifact_path(self.base_dir, slug)
+        try:
+            md_path = _artifact_path(self.base_dir, slug)
+        except ValueError:
+            return None
         if not md_path.exists():
             return None
         meta = self._read_meta(slug)
@@ -122,7 +146,7 @@ class ArtifactStore:
         slug_override: str | None = None,
     ) -> dict[str, Any]:
         """Save (or update) an artifact to local disk."""
-        slug = slug_override or _make_slug(title)
+        slug = _validate_slug(slug_override or _make_slug(title))
         md_path = _artifact_path(self.base_dir, slug)
         meta_path = self._meta_path(slug)
 
@@ -138,8 +162,11 @@ class ArtifactStore:
 
     def delete_note(self, slug: str) -> bool:
         """Delete an artifact and its metadata sidecar."""
-        md_path = _artifact_path(self.base_dir, slug)
-        meta_path = self._meta_path(slug)
+        try:
+            md_path = _artifact_path(self.base_dir, slug)
+            meta_path = self._meta_path(slug)
+        except ValueError:
+            return False
         deleted = False
         if md_path.exists():
             md_path.unlink()
@@ -255,7 +282,20 @@ class ArtifactStore:
         Handles headings (h1-h6), paragraphs, bullet lists, checklist items, and GFM tables.
         Uses python-docx; installs it if missing from build\\.venv.
         """
-        out_path = Path(out_path)
+        try:
+            from .document_protocol import (
+                UnsafePathError,
+                validate_workspace_path,
+            )
+        except ImportError:  # imported as a top-level module
+            from document_protocol import (  # type: ignore[no-redef]
+                UnsafePathError,
+                validate_workspace_path,
+            )
+        try:
+            out_path = validate_workspace_path(out_path, label="output_path")
+        except UnsafePathError as exc:
+            return {"error": str(exc)}
         try:
             from docx import Document  # type: ignore[import-untyped]
         except ImportError:

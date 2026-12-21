@@ -91,6 +91,141 @@ pub const BINARY_EXTENSIONS: &[&str] = &["dwg", "rvt"];
 pub const CHUNK_SIZE: usize = 800;
 pub const CHUNK_OVERLAP: usize = 120;
 
+const RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_reserved_component(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_uppercase();
+    RESERVED_DEVICE_NAMES.contains(&stem.as_str())
+}
+
+/// Rejects UNC paths, Windows device prefixes, NTFS alternate data streams,
+/// reserved device names, trailing dots/spaces and `..` traversal.
+pub fn validate_path_text(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("empty or invalid path".to_string());
+    }
+    if raw.starts_with(r"\\?\")
+        || raw.starts_with(r"\\.\")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//./")
+    {
+        return Err("Windows device paths are not allowed".to_string());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("UNC network paths are not allowed".to_string());
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, ch) in chars.iter().enumerate() {
+        if *ch != ':' {
+            continue;
+        }
+        let is_drive = idx == 1
+            && chars[0].is_ascii_alphabetic()
+            && (chars.len() == 2 || matches!(chars.get(2), Some('/') | Some('\\')));
+        if !is_drive {
+            return Err("NTFS alternate data streams are not allowed".to_string());
+        }
+    }
+    for part in raw.split(|c| c == '/' || c == '\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("path traversal is not allowed".to_string());
+        }
+        if part.ends_with(' ') || part.ends_with('.') {
+            return Err("trailing dots or spaces are not allowed".to_string());
+        }
+        if is_reserved_component(part) {
+            return Err("Windows reserved device name is not allowed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn reject_reparse_points(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "symlink or junction not allowed: {}",
+                        current.display()
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(format!(
+                            "reparse point not allowed: {}",
+                            current.display()
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = &meta;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Validates a path existing on disk (syntax + no symlink/reparse points).
+pub fn validate_existing_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    validate_path_text(&raw)?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path)
+    };
+    reject_reparse_points(&absolute)?;
+    let resolved = fs::canonicalize(&absolute)
+        .map_err(|e| format!("invalid path {}: {e}", absolute.display()))?;
+    reject_reparse_points(&resolved)?;
+    Ok(resolved)
+}
+
+/// Validates and canonicalises a path strictly inside `workspace_root`.
+pub fn validate_workspace_path(raw: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+    validate_path_text(raw)?;
+    let candidate = PathBuf::from(raw);
+    let absolute = if candidate.is_absolute() {
+        candidate
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(candidate)
+    };
+    reject_reparse_points(&absolute)?;
+    let resolved = fs::canonicalize(&absolute)
+        .map_err(|e| format!("invalid path {}: {e}", absolute.display()))?;
+    reject_reparse_points(&resolved)?;
+    let root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("invalid workspace root {}: {e}", workspace_root.display()))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!("path is outside the allowed workspace: {raw}"));
+    }
+    Ok(resolved)
+}
+
 pub fn file_extension(file_name: &str) -> String {
     Path::new(file_name)
         .extension()
@@ -346,8 +481,10 @@ pub fn ingest_document(
 ) -> Result<UploadedDocument, String> {
     let safe_name = sanitize_file_name(file_name)?;
     fs::create_dir_all(documents_dir).map_err(|e| e.to_string())?;
-    let stored_path = unique_path(documents_dir, &safe_name);
+    let root = fs::canonicalize(documents_dir).map_err(|e| e.to_string())?;
+    let stored_path = unique_path(&root, &safe_name);
     fs::write(&stored_path, bytes).map_err(|e| e.to_string())?;
+    let stored_path = validate_workspace_path(&stored_path.to_string_lossy(), &root)?;
 
     let (text, note) = extract_text(&safe_name, bytes);
     let chunks = chunk_text(&text, CHUNK_SIZE, CHUNK_OVERLAP);
@@ -414,16 +551,16 @@ pub fn ingest_document(
 }
 
 pub fn sanitize_file_name(file_name: &str) -> Result<String, String> {
-    // Reject traversal, separators, and reserved characters in the RAW input
-    // before extracting the final path component, otherwise `../evil.md`
-    // would silently sanitize to `evil.md` instead of being refused.
-    if file_name.is_empty()
-        || file_name.contains("..")
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name
-            .chars()
-            .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    // Reject traversal, separators, ADS colons, reserved names and trailing
+    // dots/spaces in the RAW input before extracting the final path
+    // component, otherwise `../evil.md` would silently sanitize to `evil.md`.
+    validate_path_text(file_name)?;
+    if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
+        return Err(format!("unsafe file name: {file_name}"));
+    }
+    if file_name
+        .chars()
+        .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
     {
         return Err(format!("unsafe file name: {file_name}"));
     }
@@ -431,7 +568,11 @@ pub fn sanitize_file_name(file_name: &str) -> Result<String, String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .ok_or_else(|| "empty file name".to_string())?;
-    if name.is_empty() {
+    if name.is_empty()
+        || name.ends_with(' ')
+        || name.ends_with('.')
+        || is_reserved_component(&name)
+    {
         return Err(format!("unsafe file name: {file_name}"));
     }
     Ok(name)
@@ -611,6 +752,7 @@ pub fn apply_edit_local(
             applied_via: "rust_fallback".to_string(),
         });
     }
+    let stored_path = &validate_existing_path(stored_path)?;
     let original =
         fs::read_to_string(stored_path).map_err(|e| format!("cannot read document: {e}"))?;
     let revised = apply_edit_to_text(&original, old_text, new_text)?;

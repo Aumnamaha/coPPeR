@@ -43,6 +43,8 @@ class WorkspaceBridge:
     def __init__(self) -> None:
         self._on_capture_callback: Any = None
         self._last_selection: str = ""
+        # Paths explicitly granted through the OS file dialog in native mode.
+        self._granted_paths: set[str] = set()
 
     # ---- Register a Python callback for when JS calls capture_selection() ----
     def set_capture_callback(self, callback: Any) -> None:
@@ -78,27 +80,49 @@ class WorkspaceBridge:
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
-    def load_file(self, file_path: str = "") -> dict[str, Any]:
-        """Load a document file into the workspace."""
+    def grant_file_path(self, path: str) -> dict[str, Any]:
+        """Record a path explicitly granted by the OS file dialog."""
         try:
-            if not file_path or not Path(file_path).exists():
-                # Open native file picker via webview (handled by pywebview API)
-                return {"filename": None, "content": None}
+            from .document_protocol import UnsafePathError, grant_workspace_path
+        except ImportError:  # imported as a top-level module
+            from document_protocol import UnsafePathError, grant_workspace_path  # type: ignore[no-redef]
+        try:
+            granted = grant_workspace_path(path)
+        except UnsafePathError as exc:
+            return {"error": str(exc)}
+        self._granted_paths.add(str(granted))
+        return {"success": True, "path": str(granted)}
 
-            content = Path(file_path).read_text(encoding="utf-8")
+    def load_file(self, file_path: str = "") -> dict[str, Any]:
+        """Load a document file confined to workspace/granted paths."""
+        try:
+            from .document_protocol import validate_workspace_path
+        except ImportError:  # imported as a top-level module
+            from document_protocol import validate_workspace_path  # type: ignore[no-redef]
+        try:
+            if not file_path:
+                return {"filename": None, "content": None}
+            safe_path = validate_workspace_path(file_path, label="file_path")
+            if not safe_path.exists():
+                return {"filename": None, "content": None}
+            content = safe_path.read_text(encoding="utf-8")
             return {
-                "filename": str(Path(file_path).name),
+                "filename": str(safe_path.name),
                 "content": content,
             }
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     def save_file(self, path: str = "", content: str = "") -> dict[str, Any]:
-        """Save document content to a file."""
+        """Save document content confined to workspace/granted paths."""
         try:
-            out_path = Path(path) if path else None
-            if not out_path or not content:
+            from .document_protocol import validate_workspace_path
+        except ImportError:  # imported as a top-level module
+            from document_protocol import validate_workspace_path  # type: ignore[no-redef]
+        try:
+            if not path or not content:
                 return {"success": False}
+            out_path = validate_workspace_path(path, label="file_path")
             out_path.write_text(content, encoding="utf-8")
             return {"success": True, "path": str(out_path)}
         except Exception as exc:  # noqa: BLE001
@@ -236,7 +260,12 @@ if _HAS_FASTAPI:
         repo_root = str(Path(__file__).resolve().parent.parent)
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
-        from app.document_protocol import apply_safe_edit, inspect_document
+        from app.document_protocol import (
+            UnsafePathError,
+            apply_safe_edit,
+            inspect_document,
+            validate_workspace_path,
+        )
         from app.local_auth import HEALTH_PAYLOAD, install_local_auth_middleware
 
         protocol_app = FastAPI(title="coPPeR 5-Rule Document Protocol")
@@ -254,7 +283,10 @@ if _HAS_FASTAPI:
             Returns a structured report (editable, doc_type, headings, tables,
             sheets, formula_count, metadata). Works without a neural model.
             """
-            p = Path(req.path)
+            try:
+                p = validate_workspace_path(req.path, label="path")
+            except UnsafePathError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             if not p.exists():
                 raise HTTPException(
                     status_code=404, detail=f"file not found: {req.path}"
@@ -270,18 +302,24 @@ if _HAS_FASTAPI:
             (refused_binary / refused_pdf_source_required / refused_formula_overwrite);
             HTTP 400 is returned when the edit_spec is invalid.
             """
-            p = Path(req.path)
+            try:
+                p = validate_workspace_path(req.path, label="path")
+            except UnsafePathError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             if not p.exists():
                 raise HTTPException(
                     status_code=404, detail=f"file not found: {req.path}"
                 )
-            result = apply_safe_edit(
-                p,
-                req.edit_spec,
-                backup_dir=req.backup_dir,
-                mirror_dir=req.mirror_dir,
-                allow_formula_overwrite=req.allow_formula_overwrite,
-            )
+            try:
+                result = apply_safe_edit(
+                    p,
+                    req.edit_spec,
+                    backup_dir=req.backup_dir,
+                    mirror_dir=req.mirror_dir,
+                    allow_formula_overwrite=req.allow_formula_overwrite,
+                )
+            except UnsafePathError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             body = _protocol_jsonable(result)
             if result.status == "error":
                 raise HTTPException(status_code=400, detail=body)

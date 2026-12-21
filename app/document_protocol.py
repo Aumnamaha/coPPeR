@@ -24,11 +24,164 @@ reads, edits, and verifies real files on disk only.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import stat
+import threading
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
+
+# ---------------------------------------------------------------------------
+# Path confinement (workspace boundary)
+# ---------------------------------------------------------------------------
+
+
+class UnsafePathError(ValueError):
+    """Raised when a path violates the workspace confinement rules."""
+
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_REPARSE_POINT_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_grants_lock = threading.Lock()
+_granted_paths: set[str] = set()
+
+
+def _validate_path_text(raw: str | Path) -> str:
+    """Reject UNC, device prefixes, ADS, reserved names and bad components."""
+    text = str(raw)
+    if not text or "\x00" in text:
+        raise UnsafePathError("empty or invalid path")
+    if text.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raise UnsafePathError("Windows device paths are not allowed")
+    if text.startswith(("\\\\", "//")):
+        raise UnsafePathError("UNC network paths are not allowed")
+    for idx, ch in enumerate(text):
+        if ch != ":":
+            continue
+        is_drive = (
+            idx == 1
+            and text[0].isalpha()
+            and (len(text) == 2 or text[2] in "\\/")
+        )
+        if not is_drive:
+            raise UnsafePathError("NTFS alternate data streams are not allowed")
+    normalized = text.replace("\\", "/")
+    for part in normalized.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise UnsafePathError("path traversal is not allowed")
+        if part.endswith(" ") or part.endswith("."):
+            raise UnsafePathError("trailing dots or spaces are not allowed")
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise UnsafePathError("Windows reserved device name is not allowed")
+    return text
+
+
+def _reject_reparse_points(path: Path) -> None:
+    """Reject symlinks, junctions and reparse points on any existing segment."""
+    absolute = path if path.is_absolute() else (Path.cwd() / path)
+    current = Path(absolute.anchor) if absolute.anchor else Path.cwd()
+    parts = list(absolute.parts[1:] if absolute.anchor else absolute.parts)
+    for part in parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise UnsafePathError(f"symlink or junction not allowed: {current}")
+            st = os.lstat(current)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & _REPARSE_POINT_FLAG:
+                raise UnsafePathError(f"reparse point not allowed: {current}")
+        except FileNotFoundError:
+            break
+        except OSError:
+            break
+
+
+def _canonicalise_checked(raw: str | Path, label: str = "path") -> Path:
+    text = _validate_path_text(raw)
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    _reject_reparse_points(candidate)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError as exc:
+        raise UnsafePathError(f"invalid {label}: {exc}") from exc
+    _reject_reparse_points(resolved)
+    return resolved
+
+
+def get_allowed_workspace_roots() -> list[Path]:
+    """Return the configured/allowlisted workspace roots (canonicalised)."""
+    roots: list[Path] = []
+    for env_name in ("COPPER_WORKSPACE_DIR", "COPPER_ALLOWED_WORKSPACE_ROOTS"):
+        raw = os.environ.get(env_name, "")
+        if not raw:
+            continue
+        for entry in raw.split(os.pathsep):
+            entry = entry.strip()
+            if not entry:
+                continue
+            try:
+                roots.append(_canonicalise_checked(entry, label="workspace root"))
+            except UnsafePathError:
+                continue
+    default_root = Path(__file__).resolve().parent.parent / "workspace_notes"
+    roots.append(default_root.resolve())
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for root in roots:
+        key = str(root).lower() if os.name == "nt" else str(root)
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def grant_workspace_path(raw: str | Path) -> Path:
+    """Allow one path granted by the OS file dialog (native workspace mode)."""
+    resolved = _canonicalise_checked(raw, label="granted path")
+    with _grants_lock:
+        _granted_paths.add(str(resolved))
+    return resolved
+
+
+def _is_relative_to(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_allowed_path(resolved: Path) -> bool:
+    for root in get_allowed_workspace_roots():
+        if _is_relative_to(resolved, root):
+            return True
+    with _grants_lock:
+        grants = list(_granted_paths)
+    for granted in grants:
+        granted_path = Path(granted)
+        if resolved == granted_path or _is_relative_to(resolved, granted_path):
+            return True
+    return False
+
+
+def validate_workspace_path(raw: str | Path, *, label: str = "path") -> Path:
+    """Canonicalise and validate a path strictly inside the workspace root."""
+    resolved = _canonicalise_checked(raw, label=label)
+    if not _is_allowed_path(resolved):
+        raise UnsafePathError(f"{label} is outside the allowed workspace: {raw}")
+    return resolved
+
 
 # ---------------------------------------------------------------------------
 # Extension classification (Rule 3)
@@ -162,7 +315,7 @@ def _classify(ext: str) -> tuple[str, bool, str | None]:
 def inspect_document(path: str | Path) -> DocumentReport:
     """Inspect a document and return a structured report. Never raises for
     unreadable/binary files; results are reported via ``editable``/``notes``."""
-    p = Path(path)
+    p = validate_workspace_path(path, label="document path")
     ext = p.suffix.lower()
     doc_type, editable, refusal_reason = _classify(ext)
 
@@ -301,11 +454,15 @@ def create_backup(
     Never overwrites an existing backup silently: if a same-day backup exists,
     a numeric suffix ``_1``, ``_2``, ... is appended before the extension.
     """
-    src = Path(path)
+    src = validate_workspace_path(path, label="document path")
     if not src.exists():
         raise FileNotFoundError(f"cannot back up missing file: {src}")
     day = date_str or date.today().isoformat()
-    dest_dir = Path(backup_dir) if backup_dir is not None else src.parent
+    dest_dir = (
+        validate_workspace_path(backup_dir, label="backup_dir")
+        if backup_dir is not None
+        else src.parent
+    )
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     candidate = dest_dir / f"{src.stem}_backup_{day}{src.suffix}"
@@ -518,7 +675,7 @@ def _verify_xlsx_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, str]
 
 
 def _mirror_file(path: Path, mirror_dir: str | Path) -> tuple[Path, bool]:
-    dest_dir = Path(mirror_dir)
+    dest_dir = validate_workspace_path(mirror_dir, label="mirror_dir")
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / path.name
     shutil.copy2(path, dest)
@@ -548,7 +705,11 @@ def apply_safe_edit(
     5. re-open and verify the saved file (Rule 4);
     6. optionally mirror + SHA-256 verify (Rule 5).
     """
-    p = Path(path)
+    p = validate_workspace_path(path, label="document path")
+    if backup_dir is not None:
+        backup_dir = validate_workspace_path(backup_dir, label="backup_dir")
+    if mirror_dir is not None:
+        mirror_dir = validate_workspace_path(mirror_dir, label="mirror_dir")
     report = inspect_document(p)
 
     def _result(

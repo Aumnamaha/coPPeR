@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 os.environ.setdefault("COPPER_SESSION_TOKEN", "test-session-token")
 
 import starlette.testclient as _testclient  # noqa: E402
@@ -29,3 +31,10 @@ def _compat_init(self, app, *args, **kwargs):  # type: ignore[no-untyped-def]
 
 
 _testclient.TestClient.__init__ = _compat_init
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_tmp_workspace(tmp_path, monkeypatch):
+    """Allow each test's tmp_path as a workspace root (path confinement)."""
+    monkeypatch.setenv("COPPER_ALLOWED_WORKSPACE_ROOTS", str(tmp_path))
+    yield
