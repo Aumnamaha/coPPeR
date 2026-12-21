@@ -890,7 +890,7 @@ pub fn extract_llama_server(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf
 /// user's OS/arch, downloads it into the per-app `bin/` folder, extracts
 /// `llama-server` and immediately starts the local backend. Progress is
 /// streamed via `copper://model-install-progress`.
-pub fn install_local_inference_runtime(
+pub fn install_local_inference_runtime_impl(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<BackendStartReport, String> {
@@ -1028,11 +1028,11 @@ pub fn install_local_inference_runtime(
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-pub fn install_local_inference_runtime_cmd(
+pub fn install_local_inference_runtime(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BackendStartReport, String> {
-    install_local_inference_runtime(&app, state.inner())
+    install_local_inference_runtime_impl(&app, state.inner())
 }
 
 /// Persists a user-selected `llama-server` or `python.exe` path (chosen via

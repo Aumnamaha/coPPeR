@@ -450,30 +450,58 @@ pub fn active_model_is_copper(conn: &Connection) -> bool {
 
 /// Deletes a model row. The compulsory coPPeR base model
 /// (`is_compulsory_base = 1`) can NEVER be deleted.
-pub fn delete_model_row(conn: &Connection, model_id: &str) -> Result<(), String> {
-    let compulsory: i64 = conn
+pub fn delete_model_row(conn: &mut Connection, model_id: &str) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let (compulsory, was_active): (i64, i64) = tx
         .query_row(
-            "SELECT is_compulsory_base FROM installed_models WHERE id = ?1",
+            "SELECT is_compulsory_base, is_active FROM installed_models WHERE id = ?1",
             params![model_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|e| format!("model '{model_id}' not found: {e}"))?;
     if compulsory == 1 {
         return Err("the compulsory coPPeR base model cannot be deleted".to_string());
     }
-    conn.execute(
+    let active_in_settings = get_active_model_id(&tx).as_deref() == Some(model_id);
+    tx.execute(
         "DELETE FROM installed_models WHERE id = ?1",
         params![model_id],
     )
     .map_err(|e| e.to_string())?;
-    if get_active_model_id(conn).as_deref() == Some(model_id) {
-        conn.execute(
-            "INSERT INTO app_settings (key, value) VALUES ('active_model_id', '')",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
+    if was_active == 1 || active_in_settings {
+        let base_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM installed_models
+                 WHERE is_compulsory_base = 1
+                 ORDER BY id ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        tx.execute("UPDATE installed_models SET is_active = 0", [])
+            .map_err(|e| e.to_string())?;
+        if let Some(base_id) = base_id {
+            tx.execute(
+                "UPDATE installed_models SET is_active = 1 WHERE id = ?1",
+                params![base_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('active_model_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![base_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('active_model_id', '')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 pub fn list_installed_models(conn: &Connection) -> Vec<InstalledModel> {
@@ -1076,8 +1104,8 @@ pub fn set_active_model(
 
 #[tauri::command]
 pub fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    delete_model_row(&conn, &model_id)?;
+    let mut conn = state.db.lock().map_err(|e| e.to_string())?;
+    delete_model_row(&mut conn, &model_id)?;
     drop(conn);
     let _ = delete_api_key(&model_id);
     Ok(())
@@ -1164,9 +1192,9 @@ mod tests {
 
     #[test]
     fn compulsory_base_model_cannot_be_deleted() {
-        let conn = test_conn();
+        let mut conn = test_conn();
         register_model(&conn, &sample_record(COPPER_BASE_MODEL_ID, true)).unwrap();
-        let err = delete_model_row(&conn, COPPER_BASE_MODEL_ID).unwrap_err();
+        let err = delete_model_row(&mut conn, COPPER_BASE_MODEL_ID).unwrap_err();
         assert!(err.contains("cannot be deleted"), "unexpected error: {err}");
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM installed_models", [], |r| r.get(0))
@@ -1176,13 +1204,54 @@ mod tests {
 
     #[test]
     fn non_base_model_can_be_deleted() {
-        let conn = test_conn();
+        let mut conn = test_conn();
         register_model(&conn, &sample_record("user-model", false)).unwrap();
-        delete_model_row(&conn, "user-model").unwrap();
+        delete_model_row(&mut conn, "user-model").unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM installed_models", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn deleting_active_model_reactivates_compulsory_base() {
+        let mut conn = test_conn();
+        register_model(&conn, &sample_record(COPPER_BASE_MODEL_ID, true)).unwrap();
+        register_model(&conn, &sample_record("user-model", false)).unwrap();
+        set_active_model_row(&conn, "user-model").unwrap();
+
+        delete_model_row(&mut conn, "user-model").unwrap();
+
+        assert_eq!(
+            get_active_model_id(&conn).as_deref(),
+            Some(COPPER_BASE_MODEL_ID)
+        );
+        let active: Vec<String> = conn
+            .prepare("SELECT id FROM installed_models WHERE is_active = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(active, vec![COPPER_BASE_MODEL_ID.to_string()]);
+    }
+
+    #[test]
+    fn deleting_last_active_model_clears_setting_without_duplicate_key() {
+        let mut conn = test_conn();
+        register_model(&conn, &sample_record("user-model", false)).unwrap();
+        set_active_model_row(&conn, "user-model").unwrap();
+
+        delete_model_row(&mut conn, "user-model").unwrap();
+        assert_eq!(get_active_model_id(&conn).as_deref(), Some(""));
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM app_settings WHERE key = 'active_model_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

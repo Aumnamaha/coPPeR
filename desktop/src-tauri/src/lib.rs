@@ -259,7 +259,7 @@ pub fn run() {
             // backend status + launcher (runtime discovery, public-ready)
             get_backend_status,
             start_local_backend,
-            backend_runtime::install_local_inference_runtime_cmd,
+            backend_runtime::install_local_inference_runtime,
             backend_runtime::configure_backend_executable,
             // VRAM guard
             check_and_reclaim_vram_for_copper,
