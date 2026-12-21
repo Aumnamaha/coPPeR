@@ -415,13 +415,28 @@ window.WorkspaceBridge._handleCapture = function(data) {
     }
 };
 
-// Listen for file picker result
+// Listen for file picker result (safe DOM text nodes only)
 document.addEventListener('copper:file-loaded', function(e) {
     var chip = document.getElementById('context-chip-area');
     if (chip && e.detail.label) {
-        chip.innerHTML = '<div class=\"context-chip\" title=\"'+e.detail.label+'\">' +
-            '<span>'+e.detail.label+'</span>' +
-            '<span class=\"chip-remove\" onclick=\"this.parentElement.classList.add(\\'hidden\\');this.parentElement.innerHTML=\\'\\';\">&times;</span></div>';
+        while (chip.firstChild) chip.removeChild(chip.firstChild);
+        var chipEl = document.createElement('div');
+        chipEl.className = 'context-chip';
+        chipEl.title = String(e.detail.label);
+        var labelEl = document.createElement('span');
+        labelEl.textContent = String(e.detail.label);
+        var removeEl = document.createElement('button');
+        removeEl.type = 'button';
+        removeEl.className = 'chip-remove';
+        removeEl.title = 'Remove';
+        removeEl.textContent = '\u00D7';
+        removeEl.addEventListener('click', function() {
+            chip.classList.add('hidden');
+            while (chip.firstChild) chip.removeChild(chip.firstChild);
+        });
+        chipEl.appendChild(labelEl);
+        chipEl.appendChild(removeEl);
+        chip.appendChild(chipEl);
         chip.classList.remove('hidden');
     }
 });

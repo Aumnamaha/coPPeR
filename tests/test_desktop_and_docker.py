@@ -155,10 +155,12 @@ class TestInferenceServerEndpoints:
             active_app="libreoffice_writer",
         )
 
-        assert len(messages) == 2  # system + user
+        assert len(messages) == 3  # system + untrusted context + instruction
         assert messages[0]["role"] == "system"
+        assert "UNTRUSTED_DOCUMENT_CONTEXT_BEGIN" in messages[1]["content"]
         assert "<|sel_start|>" in messages[1]["content"]
         assert "<|sel_end|>" in messages[1]["content"]
+        assert messages[2]["content"].startswith("USER_INSTRUCTION_BEGIN")
 
         # Test validation of cursor_span_edit output
         is_valid, _reason = validate_teacher_output(

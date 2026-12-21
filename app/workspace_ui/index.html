@@ -3,9 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'self' http://127.0.0.1:8088 http://127.0.0.1:8000">
 <title>coPPeR Workspace</title>
-<link rel="stylesheet" href="/workspace/styles.css">
-<script src="/workspace/app.js"></script>
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
 </head>
 <body>
 <div id="app" class="split-layout" data-session-token="__COPPER_SESSION_TOKEN__">

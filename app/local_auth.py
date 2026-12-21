@@ -39,6 +39,8 @@ _PUBLIC_GET_PATHS = frozenset(
         "/workspace",
         "/workspace/styles.css",
         "/workspace/app.js",
+        "/styles.css",
+        "/app.js",
     }
 )
 

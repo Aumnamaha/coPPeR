@@ -408,3 +408,8 @@ html, body {
   .agents-panel { right: 10px; width: calc(100vw - 20px); }
 }
 
+
+/* Phase 1D: safe DOM render classes (replaces inline style attributes) */
+.citation-row { margin-top: 8px; padding-top: 6px; border-top: 1px solid #EBF1F8; }
+.ai-error { color: #DC2626; font-size: 12px; margin-top: 4px; }
+.chip-remove { background: transparent; border: none; cursor: pointer; color: inherit; font-size: 14px; padding: 0 2px; }

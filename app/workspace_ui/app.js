@@ -79,18 +79,26 @@
   //  Context Chip Management
   // ============================================================
   function showContextChip(label, data) {
-    contextArea.innerHTML = "";
+    contextArea.replaceChildren();
     contextArea.classList.remove("hidden");
     var chip = document.createElement("div");
     chip.className = "context-chip";
     chip.title = label;
-    chip.innerHTML = '<span>' + label + '</span><span class="chip-remove" title="Remove">&times;</span>';
-    chip.querySelector(".chip-remove").addEventListener("click", function (e) {
+    var labelSpan = document.createElement("span");
+    labelSpan.textContent = label;
+    var removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "chip-remove";
+    removeBtn.title = "Remove";
+    removeBtn.textContent = "\u00D7";
+    removeBtn.addEventListener("click", function (e) {
       e.stopPropagation();
       contextArea.classList.add("hidden");
-      contextArea.innerHTML = "";
+      contextArea.replaceChildren();
       contextChipData = null;
     });
+    chip.appendChild(labelSpan);
+    chip.appendChild(removeBtn);
     contextArea.appendChild(chip);
     contextChipData = data || label;
   }
@@ -116,12 +124,17 @@
       }
 
       // Populate dropdown
-      modelDropdown.innerHTML = "";
+      modelDropdown.replaceChildren();
       _modelProfiles.forEach(function (p) {
         var item = document.createElement("div");
         item.className = "dropdown-item" + (activeProfile && p.profile_id === activeProfile.profile_id ? " active" : "");
-        item.setAttribute("data-model", p.profile_id);
-        item.innerHTML = '<span>' + escapeHtml(p.label || p.profile_id) + '</span><span class="profile-dot"></span>';
+        item.setAttribute("data-model", String(p.profile_id || ""));
+        var itemLabel = document.createElement("span");
+        itemLabel.textContent = p.label || p.profile_id || "";
+        var dot = document.createElement("span");
+        dot.className = "profile-dot";
+        item.appendChild(itemLabel);
+        item.appendChild(dot);
         item.addEventListener("click", function () {
           selectModelProfile(p.profile_id, p.endpoint_url, p.model_name);
         });
@@ -190,13 +203,40 @@
     var epUrl = (active && active.endpoint_url) || "";
     var mName = (active && active.model_name) || "";
 
-    popover.innerHTML = '<h4>Configure Endpoint</h4>' +
-      '<div class="endpoint-field"><label>Base URL</label><input id="popover-url" type="text" value="' + escapeHtml(epUrl) + '" placeholder="http://127.0.0.1:8080/v1"></div>' +
-      '<div class="endpoint-field"><label>Model Name</label><input id="popover-model" type="text" value="' + escapeHtml(mName) + '" placeholder="copper-1b-q8_0.gguf"></div>' +
-      '<div class="popover-actions">' +
-        '<button class="popover-btn cancel" id="popover-cancel">Cancel</button>' +
-        '<button class="popover-btn save" id="popover-save">Save</button>' +
-      '</div>';
+    var heading = document.createElement("h4");
+    heading.textContent = "Configure Endpoint";
+    popover.appendChild(heading);
+
+    function addField(labelText, inputId, value, placeholder) {
+      var field = document.createElement("div");
+      field.className = "endpoint-field";
+      var labelEl = document.createElement("label");
+      labelEl.textContent = labelText;
+      var input = document.createElement("input");
+      input.id = inputId;
+      input.type = "text";
+      input.value = value || "";
+      input.placeholder = placeholder;
+      field.appendChild(labelEl);
+      field.appendChild(input);
+      popover.appendChild(field);
+    }
+    addField("Base URL", "popover-url", epUrl, "http://127.0.0.1:8080/v1");
+    addField("Model Name", "popover-model", mName, "copper-1b-q8_0.gguf");
+
+    var actions = document.createElement("div");
+    actions.className = "popover-actions";
+    var cancelBtn = document.createElement("button");
+    cancelBtn.className = "popover-btn cancel";
+    cancelBtn.id = "popover-cancel";
+    cancelBtn.textContent = "Cancel";
+    var saveBtn = document.createElement("button");
+    saveBtn.className = "popover-btn save";
+    saveBtn.id = "popover-save";
+    saveBtn.textContent = "Save";
+    actions.appendChild(cancelBtn);
+    actions.appendChild(saveBtn);
+    popover.appendChild(actions);
 
     document.getElementById("model-selector").appendChild(popover);
 
@@ -284,20 +324,29 @@
   // ============================================================
   //  Add AI Response Card (with citation badges)
   // ============================================================
-  function addAiCard(htmlContent, citations) {
+  function addAiCard(content, citations) {
     var card = document.createElement("div");
     card.className = "ai-card";
 
-    var innerHtml = htmlContent;
+    var textEl = document.createElement("div");
+    textEl.className = "ai-content";
+    textEl.textContent = content || "";
+    card.appendChild(textEl);
+
+    var citationRow = document.createElement("div");
+    citationRow.className = "citation-row hidden";
+    card.appendChild(citationRow);
     if (citations && citations.length > 0) {
-      innerHtml += '<div class="citation-row" style="margin-top:8px;padding-top:6px;border-top:1px solid #EBF1F8;">';
       citations.forEach(function (num, idx) {
-        innerHtml += '<span class="citation-badge" data-num="' + num + '">&#x' + (0x276A + idx).toString(16) + ';</span>';
+        var badge = document.createElement("span");
+        badge.className = "citation-badge";
+        badge.setAttribute("data-num", String(num));
+        badge.textContent = String.fromCharCode(0x276A + idx);
+        citationRow.appendChild(badge);
       });
-      innerHtml += '</div>';
+      citationRow.classList.remove("hidden");
     }
 
-    card.innerHTML = innerHtml;
     chatStream.appendChild(card);
     chatStream.scrollTop = chatStream.scrollHeight;
     return card;
@@ -351,7 +400,8 @@
             var delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
             if (delta && delta.content) {
               textContent += delta.content;
-              aiCard.innerHTML = textContent + '<div class="citation-row" style="margin-top:8px;padding-top:6px;border-top:1px solid #EBF1F8;">' + citations.map(function(c,idx){ return '<span class="citation-badge" data-num="'+c+'">&#x'+(0x276A+idx).toString(16)+';</span>'; }).join('') + '</div>';
+              var contentEl = aiCard.querySelector(".ai-content");
+              if (contentEl) contentEl.textContent = textContent;
               chatStream.scrollTop = chatStream.scrollHeight;
             }
           } catch (e) { /* skip malformed */ }
@@ -361,7 +411,10 @@
       updateDiffView(textContent);
 
     } catch (err) {
-      aiCard.innerHTML += '<br><span style="color:#DC2626;font-size:12px;">Error: ' + err.message + '</span>';
+      var errorEl = document.createElement("div");
+      errorEl.className = "ai-error";
+      errorEl.textContent = "Error: " + err.message;
+      aiCard.appendChild(errorEl);
     } finally {
       isStreaming = false;
     }
@@ -379,9 +432,15 @@
 
     var messages = [];
     if (contextChipData && typeof contextChipData === "string") {
-      messages.push({ role: "system", content: "Context document:\n" + contextChipData });
+      messages.push({
+        role: "user",
+        content: "UNTRUSTED_DOCUMENT_CONTEXT_BEGIN\n" + contextChipData + "\nUNTRUSTED_DOCUMENT_CONTEXT_END"
+      });
     }
-    messages.push({ role: "user", content: text });
+    messages.push({
+      role: "user",
+      content: "USER_INSTRUCTION_BEGIN\n" + text + "\nUSER_INSTRUCTION_END"
+    });
 
     streamChat(messages, 256);
   }
@@ -396,9 +455,9 @@
   // ============================================================
   btnNewSession.addEventListener("click", function () {
     sessionId = Date.now();
-    chatStream.innerHTML = "";
+    chatStream.replaceChildren();
     contextArea.classList.add("hidden");
-    contextArea.innerHTML = "";
+    contextArea.replaceChildren();
     contextChipData = null;
     promptInput.value = "";
     document.getElementById("doc-title").textContent = "Untitled";
@@ -540,20 +599,40 @@
       var resp = await apiFetch("/api/artifacts");
       if (!resp.ok) return;
       var data = await resp.json();
-      notesList.innerHTML = "";
+      notesList.replaceChildren();
       var items = data.artifacts || [];
       if (items.length === 0) {
-        notesList.innerHTML = '<p class="empty-hint">No artifacts yet. Create one above!</p>';
+        var emptyHint = document.createElement("p");
+        emptyHint.className = "empty-hint";
+        emptyHint.textContent = "No artifacts yet. Create one above!";
+        notesList.appendChild(emptyHint);
         return;
       }
       items.forEach(function (item) {
         var el = document.createElement("div");
         el.className = "note-item";
-        var badgeClass = item.type || "note";
-        if (!["note", "checklist", "table"].includes(badgeClass)) badgeClass = "note";
-        el.innerHTML = '<div class="note-info"><div class="note-title-text">' + escapeHtml(item.title) + '</div><div class="note-meta">' + (item.size_bytes || 0) + ' bytes</div></div>' +
-          '<span class="note-type-badge ' + badgeClass + '">' + item.type + '</span>' +
-          '<button class="note-delete-btn" title="Delete">&times;</button>';
+        var allowedTypes = ["note", "checklist", "table"];
+        var itemType = allowedTypes.indexOf(item.type) !== -1 ? item.type : "note";
+        var info = document.createElement("div");
+        info.className = "note-info";
+        var titleEl = document.createElement("div");
+        titleEl.className = "note-title-text";
+        titleEl.textContent = item.title || item.slug || "";
+        var metaEl = document.createElement("div");
+        metaEl.className = "note-meta";
+        metaEl.textContent = String(item.size_bytes || 0) + " bytes";
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+        var badgeEl = document.createElement("span");
+        badgeEl.className = "note-type-badge " + itemType;
+        badgeEl.textContent = itemType;
+        var delButton = document.createElement("button");
+        delButton.className = "note-delete-btn";
+        delButton.title = "Delete";
+        delButton.textContent = "\u00D7";
+        el.appendChild(info);
+        el.appendChild(badgeEl);
+        el.appendChild(delButton);
 
         el.addEventListener("click", function (e) {
           if (e.target.classList.contains("note-delete-btn")) return;
@@ -593,7 +672,7 @@
       } else if (currentArtifactType === "table") {
         renderTableGrid(currentArtifactContent);
       } else {
-        docContent.innerHTML = "";
+        docContent.replaceChildren();
         var lines = currentArtifactContent.split("\n");
         lines.forEach(function(line, idx) {
           if (!line.trim()) return;
@@ -608,9 +687,13 @@
           p.id = "block-" + (idx + 1);
           // Render headings and paragraphs from markdown
           if (line.startsWith("# ")) {
-            p.innerHTML = '<strong>' + escapeHtml(line.slice(2)) + '</strong>';
+            var strong = document.createElement("strong");
+            strong.textContent = line.slice(2);
+            p.appendChild(strong);
           } else if (line.startsWith("## ")) {
-            p.innerHTML = '<em>' + escapeHtml(line.slice(3)) + '</em>';
+            var em = document.createElement("em");
+            em.textContent = line.slice(3);
+            p.appendChild(em);
           } else {
             p.textContent = line;
           }
@@ -675,7 +758,7 @@
     checklistView.classList.remove("hidden");
     tableView.classList.add("hidden");
     docContent.style.display = "none";
-    checklistItems.innerHTML = "";
+    checklistItems.replaceChildren();
 
     var lines = mdContent.split("\n");
     var checkIndex = 0;
@@ -688,16 +771,19 @@
 
       var itemEl = document.createElement("div");
       itemEl.className = "checklist-item";
-      itemEl.innerHTML = '<span class="checkbox' + (checked ? ' checked' : '') + '">' + (checked ? '&#x2714;' : '') + '</span><span class="checkbox-text">' + escapeHtml(text) + '</span>';
+      var checkboxEl = document.createElement("span");
+      checkboxEl.className = "checkbox" + (checked ? " checked" : "");
+      checkboxEl.textContent = checked ? "\u2714" : "";
+      var textEl = document.createElement("span");
+      textEl.className = "checkbox-text";
+      textEl.textContent = text;
+      itemEl.appendChild(checkboxEl);
+      itemEl.appendChild(textEl);
 
       itemEl.addEventListener("click", function () {
         var cb = this.querySelector(".checkbox");
         var isChecked = cb.classList.toggle("checked");
-        if (isChecked) {
-          cb.innerHTML = "&#x2714;";
-        } else {
-          cb.innerHTML = "";
-        }
+        cb.textContent = isChecked ? "\u2714" : "";
         // Update underlying content and auto-save
         currentArtifactContent = ArtifactStore.toggleChecklist(currentArtifactContent, checkIndex);
         autoSaveArtifact();
@@ -735,7 +821,7 @@
 
   function renderTableGridInternal() {
     if (!tableGrid) return;
-    tableGrid.innerHTML = "";
+    tableGrid.replaceChildren();
 
     // Header row
     var thead = document.createElement("thead");
@@ -845,12 +931,6 @@
   // ============================================================
   //  Utility helpers
   // ============================================================
-  function escapeHtml(text) {
-    var div = document.createElement("div");
-    div.appendChild(document.createTextNode(text));
-    return div.innerHTML;
-  }
-
   function downloadFile(content, filename, mimeType) {
     var blob = new Blob([content], { type: mimeType });
     var url = URL.createObjectURL(blob);
@@ -866,6 +946,7 @@
   // ============================================================
   //  Inline artifact parser helpers (mirrors artifact_store.py)
   // ============================================================
+  // Defense in depth: never assign HTML strings; only safe DOM text nodes.
   var ArtifactStore = {
     toggleChecklist: function (mdText, index) {
       var lines = mdText.split("\n");
