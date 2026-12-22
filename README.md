@@ -61,7 +61,7 @@ Everything runs locally on `127.0.0.1` — no cloud dependency is required.
 - **Mode A — standalone GGUF engine**: `llama-server` / `llama-server.exe` is discovered at runtime (per-app `bin/` folder, folder next to the executable, or system `PATH`) and launched as `llama-server -m <model.gguf> --host 127.0.0.1 --port <port> -c 8192 -ngl 99` with `CREATE_NO_WINDOW` on Windows, then polled until `/health` and `/v1/models` respond.
 - **Mode B — Python Document Protocol server**: a coPPeR repository and a Python interpreter able to `import uvicorn, fastapi, torch` are discovered at runtime (never compile-time); the server is spawned as `python -m uvicorn <app> --host 127.0.0.1 --port 8000`.
 - **Zero-download chat fallback**: if `llama-server` is not installed but the discovered Python environment can `import llama_cpp.server`, the chat engine is started on `:8001` via `python -m llama_cpp.server --model <model.gguf> --host 127.0.0.1 --port 8001 --n_ctx 8192 --n_gpu_layers -1`.
-- **1-click auto-installer** (`install_local_inference_runtime`): downloads the official prebuilt llama.cpp release for the user's OS/arch from `https://github.com/ggml-org/llama.cpp/releases/latest` into the per-app `bin/` folder, extracts `llama-server`, and immediately starts the chat engine — surfaced in the UI as **"Install & Start Chat Engine"**.
+- **Auto-installer** (`install_local_inference_runtime`): downloads the pinned `llama.cpp` `b7000` release for the user's OS/arch into the per-app `bin/` folder, extracts `llama-server`, and starts the chat engine — surfaced in the UI as **"Install & Start Chat Engine"**. It fails closed until the official SHA-256 digests are pinned; no silent unverified download occurs.
 - **Custom executable picker** (`configure_backend_executable`): select any `llama-server` or `python.exe` via the native file dialog; the choice is persisted in the SQLite `app_settings` table.
 - The status model distinguishes `protocol_online` (`:8000/health`) from `llm_online` (chat-completion endpoint), exposing a `needs_llm_engine` flag so the UI never pretends LLM chat is ready when it is not.
 
@@ -348,7 +348,7 @@ docker compose -f docker/docker-compose.yml up --build
 - **Native split-canvas workspace** — `app/workspace_app.py` hosts a native WebView2 window (no browser tab, no Node.js): assistant rail + document/diff canvas, dashed-square selection capture from any active window, numbered point-back citations, SSE token streaming on `/v1/chat/completions` and `/edit/stream`, global `Ctrl+Alt+Space` hotkey.
 - **Structured artifacts & persistence** — `app/artifact_store.py` manages `.md` notes, interactive checklists (`- [ ]` / `- [x]`), inline-editable GFM tables, and DOCX export via `python-docx`.
 - **Parallel multi-agent runner ("Send to Work")** — `app/agent_runner.py` runs 4 specialized sub-agents in parallel (Extractor, Table Builder, Proofreader, Artifact Packager) behind a human-in-the-loop approval gate (`approve_job()` / `reject_job()`), with live per-agent progress cards.
-- **Live hybrid model switcher** — `app/model_router.py` profiles: `coPPeR-1B Local` (PyTorch CUDA/CPU), `coPPeR-1B GGUF / Arc A750` (llama-server at `http://127.0.0.1:8080/v1`), `Qwen-35B LAN` (LM Studio at `http://192.168.56.1:1234/v1`), and `BYOK Cloud OpenAI-Compatible`; live switcher pill + endpoint configuration popover + Arc A750 sync-bundle generator (`/api/models/arc-bundle`).
+- **Live hybrid model switcher** — `app/model_router.py` profiles: `coPPeR-1B Local` (PyTorch CUDA/CPU, no remote egress), `coPPeR-1B GGUF / Arc A750` (llama-server at `http://127.0.0.1:8080/v1`), `Qwen-35B LAN` (LM Studio at `http://192.168.56.1:1234/v1` unless `allow_remote_egress=True` and the allowlist env vars are set), and `BYOK Cloud OpenAI-Compatible`; remote egress requires explicit `allow_remote_egress=True` plus allowlist environment variables.
 - **Windows packaging** — `scripts/build_windows_app.py` (PyInstaller) and the `Launch_coPPeR.bat` one-click launcher.
 
 ### Deterministic 5-Rule Document Protocol (no model required)
@@ -538,6 +538,17 @@ The macOS app is unsigned; the release notes include the Gatekeeper `xattr -cr` 
 | **CUDA** | cu132 (CUDA 13.2), `TORCH_CUDA_ARCH_LIST=12.0` for Blackwell |
 | **Shell** | Windows PowerShell 5.1 |
 | **Desktop toolchain** | Rust stable (`x86_64-pc-windows-msvc`), Node.js 22, Tauri v2 CLI |
+
+---
+
+## Hardened Runtime Behavior
+
+- **Localhost auth** — FastAPI routes require `X-coPPeR-Token`; `GET /health` is public and returns `{"status":"ok","app":"copper","version":"0.1.3"}`. The standalone `app/desktop_overlay.py` requires `COPPER_SESSION_TOKEN` to be set in its environment.
+- **HTTP paste is default-off** — enable with `COPPER_ENABLE_HTTP_PASTE=1` plus a single-use nonce from `GET /api/workspace/apply-nonce`.
+- **Workspace path confinement** — set `COPPER_WORKSPACE_DIR`; uploads/documents are capped at **25 MB** and **64 MiB** respectively; OOXML and magic-byte checks reject renamed `.dwg`/`.rvt`/PDF files; formula writes require confirmation and CSV/table content is neutralized.
+- **Loopback-only model router endpoints** — remote endpoints need `allow_remote_egress=True` plus the allowlist environment variables.
+- **Base model gate** — the compulsory coPPeR base model is verified by SHA-256. The `llama.cpp` `b7000` installer fails closed until official SHA-256 digests are pinned; use the explicit `custom_unverified` local GGUF import path for unverified weights.
+- **Cloud BYOK** — disabled in this build; no OS keychain storage is active.
 
 ---
 
