@@ -21,54 +21,58 @@ from typing import Any
 # 64-bit Win32 API signatures (fixes pointer truncation on x64 Windows)
 # ---------------------------------------------------------------------------
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-
-# --- user32 functions ---
-user32.OpenClipboard.argtypes = [ctypes.wintypes.HWND]
-user32.OpenClipboard.restype = ctypes.wintypes.BOOL
-
-user32.CloseClipboard.argtypes = []
-user32.CloseClipboard.restype = ctypes.wintypes.BOOL
-
-user32.EmptyClipboard.argtypes = []
-user32.EmptyClipboard.restype = ctypes.wintypes.BOOL
-
-user32.GetClipboardData.argtypes = [ctypes.wintypes.UINT]
-user32.GetClipboardData.restype = ctypes.wintypes.HANDLE
-
-user32.SetClipboardData.argtypes = [ctypes.wintypes.UINT, ctypes.wintypes.HANDLE]
-user32.SetClipboardData.restype = ctypes.wintypes.HANDLE
-
-user32.GetForegroundWindow.argtypes = []
-user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
-
-user32.GetWindowTextLengthW.argtypes = [ctypes.wintypes.HWND]
-user32.GetWindowTextLengthW.restype = ctypes.c_int
-
-user32.GetWindowTextW.argtypes = [
-    ctypes.wintypes.HWND,
-    ctypes.wintypes.LPWSTR,
-    ctypes.c_int,
-]
-user32.GetWindowTextW.restype = ctypes.c_int
-
-# SendInput: SendInput(nInputs, pInputs, cbSize) -> c_uint32
-user32.SendInput.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-user32.SendInput.restype = ctypes.c_uint32
-
-# --- kernel32 functions ---
-kernel32.GlobalAlloc.argtypes = [ctypes.wintypes.UINT, ctypes.c_size_t]
-kernel32.GlobalAlloc.restype = ctypes.wintypes.HGLOBAL
-
-kernel32.GlobalLock.argtypes = [ctypes.wintypes.HGLOBAL]
-kernel32.GlobalLock.restype = ctypes.c_void_p
-
-kernel32.GlobalUnlock.argtypes = [ctypes.wintypes.HGLOBAL]
-kernel32.GlobalUnlock.restype = ctypes.wintypes.BOOL
-
-kernel32.GlobalFree.argtypes = [ctypes.wintypes.HGLOBAL]
-kernel32.GlobalFree.restype = ctypes.wintypes.HGLOBAL
+if platform.system() == "Windows":
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    
+    # --- user32 functions ---
+    user32.OpenClipboard.argtypes = [ctypes.wintypes.HWND]
+    user32.OpenClipboard.restype = ctypes.wintypes.BOOL
+    
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.wintypes.BOOL
+    
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = ctypes.wintypes.BOOL
+    
+    user32.GetClipboardData.argtypes = [ctypes.wintypes.UINT]
+    user32.GetClipboardData.restype = ctypes.wintypes.HANDLE
+    
+    user32.SetClipboardData.argtypes = [ctypes.wintypes.UINT, ctypes.wintypes.HANDLE]
+    user32.SetClipboardData.restype = ctypes.wintypes.HANDLE
+    
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+    
+    user32.GetWindowTextLengthW.argtypes = [ctypes.wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    
+    user32.GetWindowTextW.argtypes = [
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.LPWSTR,
+        ctypes.c_int,
+    ]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    
+    # SendInput: SendInput(nInputs, pInputs, cbSize) -> c_uint32
+    user32.SendInput.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    user32.SendInput.restype = ctypes.c_uint32
+    
+    # --- kernel32 functions ---
+    kernel32.GlobalAlloc.argtypes = [ctypes.wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.wintypes.HGLOBAL
+    
+    kernel32.GlobalLock.argtypes = [ctypes.wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    
+    kernel32.GlobalUnlock.argtypes = [ctypes.wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = ctypes.wintypes.BOOL
+    
+    kernel32.GlobalFree.argtypes = [ctypes.wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = ctypes.wintypes.HGLOBAL
+else:
+    user32 = None
+    kernel32 = None
 
 
 # Import screen-aware tool specs from data_schemas
