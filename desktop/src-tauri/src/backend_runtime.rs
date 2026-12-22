@@ -37,6 +37,11 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::AppState;
 
+#[cfg(unix)]
+extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
 /// SQLite `app_settings` key holding the user-configured backend executable.
 pub const BACKEND_EXECUTABLE_KEY: &str = "backend_executable";
 
@@ -44,9 +49,81 @@ pub const BACKEND_EXECUTABLE_KEY: &str = "backend_executable";
 /* Well-known directories                                              */
 /* ------------------------------------------------------------------ */
 
+/// Rejects relative paths, UNC/device prefixes, embedded NULs, and `..`
+/// components. Returns the normalised absolute path on success.
+pub fn validate_absolute_path_syntax(raw: &str) -> Result<PathBuf, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("path is empty".to_string());
+    }
+    if text.contains('\0') {
+        return Err("path contains a NUL byte".to_string());
+    }
+    let forward = text.replace('\\', "/");
+    if forward.starts_with("//") {
+        return Err(format!("UNC or device paths are not allowed: {text}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = text.as_bytes();
+        let drive_absolute = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if !drive_absolute {
+            return Err(format!("path must be an absolute drive path: {text}"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !text.starts_with('/') {
+            return Err(format!("path must be absolute: {text}"));
+        }
+    }
+    let path = PathBuf::from(text);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("path must not contain '..': {text}"));
+    }
+    Ok(path)
+}
+
+/// `true` when `path` is a symlink or a Windows reparse point (junction).
+pub fn is_redirected_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads an environment variable and requires an absolute, non-redirected
+/// directory path.
+pub fn validated_env_dir(var: &str) -> Result<PathBuf, String> {
+    let raw = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+    let path = validate_absolute_path_syntax(&raw)?;
+    if is_redirected_path(&path) {
+        return Err(format!("{var} resolves to a redirected or reparse point"));
+    }
+    Ok(path)
+}
+
 /// Per-app data directory: `%APPDATA%\com.aumnamaha.copperdesktop`.
 pub fn app_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("com.aumnamaha.copperdesktop"))
+    validated_env_dir("APPDATA")
+        .ok()
+        .map(|v| v.join("com.aumnamaha.copperdesktop"))
 }
 
 /// Per-app runtime folder for downloaded `llama-server` binaries.
@@ -91,8 +168,8 @@ pub fn detect_llama_server(conn: Option<&Connection>) -> Option<PathBuf> {
         }
     }
     for var in ["APPDATA", "LOCALAPPDATA"] {
-        if let Ok(root) = std::env::var(var) {
-            let candidate = Path::new(&root)
+        if let Ok(root) = validated_env_dir(var) {
+            let candidate = root
                 .join("com.aumnamaha.copperdesktop")
                 .join("bin")
                 .join(llama_server_file_name());
@@ -152,32 +229,18 @@ fn is_repo_root(dir: &Path) -> bool {
     dir.join("app").is_dir()
 }
 
-/// Locates the coPPeR repository root entirely at RUNTIME (never
-/// compile-time): `COPPER_REPO_DIR` env var, the current working directory,
-/// ancestors of the running executable, and
-/// `%USERPROFILE%\Documents\Proj\coPPeR` when it exists on disk.
+/// Locates the coPPeR repository root from trusted locations only: ancestors
+/// of the running executable and `%USERPROFILE%\Documents\Proj\coPPeR`. The
+/// current working directory and `COPPER_REPO_DIR` are intentionally ignored
+/// so a hostile working directory cannot supply Python modules to the backend.
 pub fn detect_repo_root() -> Option<PathBuf> {
-    if let Ok(env_root) = std::env::var("COPPER_REPO_DIR") {
-        let candidate = PathBuf::from(env_root);
-        if is_repo_root(&candidate) {
-            return Some(candidate);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = cwd.ancestors().find(|p| is_repo_root(p)) {
-            return Some(root.to_path_buf());
-        }
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = exe.ancestors().find(|p| is_repo_root(p)) {
             return Some(root.to_path_buf());
         }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let candidate = Path::new(&profile)
-            .join("Documents")
-            .join("Proj")
-            .join("coPPeR");
+    if let Ok(profile) = validated_env_dir("USERPROFILE") {
+        let candidate = profile.join("Documents").join("Proj").join("coPPeR");
         if is_repo_root(&candidate) {
             return Some(candidate);
         }
@@ -198,9 +261,9 @@ fn candidate_pythons(repo_root: Option<&Path>) -> Vec<PathBuf> {
         );
         out.push(repo.join("build").join(".venv").join("bin").join("python"));
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    if let Ok(profile) = validated_env_dir("USERPROFILE") {
         out.push(
-            Path::new(&profile)
+            profile
                 .join("Documents")
                 .join("finalenv")
                 .join("Scripts")
@@ -397,6 +460,51 @@ pub const PROTOCOL_PORT: u16 = 8000;
 /// Port of the dedicated GGUF LLM chat engine beside the protocol server.
 pub const LLM_PORT: u16 = 8001;
 
+/// Hard cap for probe response bodies so a local impostor cannot stream an
+/// unbounded body into the desktop process.
+pub const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+
+/// `true` when a `/health` JSON payload identifies the coPPeR backend
+/// (`{"status":"ok","app":"copper"}`).
+pub fn copper_health_json(value: &serde_json::Value) -> bool {
+    value.get("app").and_then(|v| v.as_str()) == Some("copper")
+        && value.get("status").and_then(|v| v.as_str()) == Some("ok")
+}
+
+/// `true` when a `/v1/models` JSON payload matches the OpenAI list schema
+/// with at least one model entry that carries a string `id`.
+pub fn models_json_is_valid(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if let Some(kind) = object.get("object").and_then(|v| v.as_str()) {
+        if kind != "list" {
+            return false;
+        }
+    }
+    let Some(data) = object.get("data").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if data.is_empty() {
+        return false;
+    }
+    data.iter().all(|item| {
+        item.as_object()
+            .map(|obj| obj.get("id").and_then(|id| id.as_str()).is_some())
+            .unwrap_or(false)
+    })
+}
+
+fn read_limited_blocking(resp: reqwest::blocking::Response, cap: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = resp.take((cap as u64) + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    Some(buf)
+}
+
 fn probe_client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_millis(1200))
@@ -404,24 +512,50 @@ fn probe_client() -> reqwest::blocking::Client {
         .unwrap_or_default()
 }
 
-/// `true` when ANY HTTP answer arrives on the port (even 404): a server is
-/// listening. Used for the Document Protocol role on :8000, whose app has
-/// no `/health` route.
-pub fn port_responds(port: u16) -> bool {
-    probe_client()
-        .get(format!("http://127.0.0.1:{port}/"))
+/// `true` only when `:port/health` answers 200 with the coPPeR identity
+/// payload (`app == "copper"`). A random local server on the port is refused.
+pub fn protocol_responds(port: u16) -> bool {
+    let Ok(resp) = probe_client()
+        .get(format!("http://127.0.0.1:{port}/health"))
         .send()
-        .is_ok()
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(body) = read_limited_blocking(resp, MAX_PROBE_BODY_BYTES) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|value| copper_health_json(&value))
+        .unwrap_or(false)
 }
 
-/// `true` when an OpenAI-compatible `/v1/models` endpoint answers 200 on
-/// the port: a real LLM chat runtime (llama-server, llama_cpp.server, …).
+/// `true` only when `/v1/models` answers 200 with a valid OpenAI model-list
+/// schema. A random local server on the port is refused.
 pub fn llm_runtime_responds(port: u16) -> bool {
-    probe_client()
+    let Ok(resp) = probe_client()
         .get(format!("http://127.0.0.1:{port}/v1/models"))
         .send()
-        .map(|r| r.status().is_success())
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(body) = read_limited_blocking(resp, MAX_PROBE_BODY_BYTES) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|value| models_json_is_valid(&value))
         .unwrap_or(false)
+}
+
+fn start_lock() -> &'static std::sync::Mutex<()> {
+    use std::sync::{Mutex, OnceLock};
+    static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    START_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// Port currently serving an OpenAI-compatible chat runtime: :8001 first
@@ -496,34 +630,167 @@ fn kill_on_close_job_handle() -> Option<windows::Win32::Foundation::HANDLE> {
     }
 }
 
-/// Spawns a command in the kill-on-close Job Object on Windows. On other
-/// platforms this is a plain spawn.
-#[cfg(target_os = "windows")]
-fn spawn_in_kill_on_close_job(cmd: &mut Command) -> Result<std::process::Child, String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+/// One spawned child tracked for cleanup on readiness failure or app exit.
+struct TrackedChild {
+    #[allow(dead_code)]
+    label: String,
+    pid: u32,
+    child: std::process::Child,
+}
 
-    let job = kill_on_close_job_handle()
-        .ok_or_else(|| "failed to create Windows job object for llama-server".to_string())?;
+fn children_registry() -> &'static std::sync::Mutex<Vec<TrackedChild>> {
+    use std::sync::{Mutex, OnceLock};
+    static CHILDREN: OnceLock<Mutex<Vec<TrackedChild>>> = OnceLock::new();
+    CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Spawns a command with platform isolation: Windows assigns the child to
+/// the kill-on-close Job Object; Unix places it in its own process group so
+/// `killpg` can terminate the whole tree.
+fn spawn_isolated_process(cmd: &mut Command, label: &str) -> Result<std::process::Child, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
-    let process = HANDLE(child.as_raw_handle());
-    if let Err(err) = unsafe { AssignProcessToJobObject(job, process) } {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "failed to assign llama-server to kill-on-close job object: {err}"
-        ));
+        .map_err(|e| format!("failed to spawn {label}: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let Some(job) = kill_on_close_job_handle() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to create Windows job object for {label}"));
+        };
+        let process = HANDLE(child.as_raw_handle());
+        if let Err(err) = unsafe { AssignProcessToJobObject(job, process) } {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "failed to assign {label} to kill-on-close job object: {err}"
+            ));
+        }
     }
     Ok(child)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn spawn_in_kill_on_close_job(cmd: &mut Command) -> Result<std::process::Child, String> {
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn llama-server: {e}"))
+/// Spawns a child and tracks it in the global registry. Returns its PID.
+pub fn spawn_tracked_child(cmd: &mut Command, label: &str) -> Result<u32, String> {
+    let child = spawn_isolated_process(cmd, label)?;
+    let pid = child.id();
+    let mut registry = children_registry()
+        .lock()
+        .map_err(|_| "child registry lock poisoned".to_string())?;
+    registry.retain_mut(|tracked| !matches!(tracked.child.try_wait(), Ok(Some(_))));
+    registry.push(TrackedChild {
+        label: label.to_string(),
+        pid,
+        child,
+    });
+    Ok(pid)
+}
+
+/// Kills and reaps one tracked child. On Unix the whole process group is
+/// signalled as well.
+fn terminate_tracked_child(tracked: &mut TrackedChild) {
+    #[cfg(unix)]
+    unsafe {
+        killpg(tracked.pid as i32, 15);
+    }
+    let _ = tracked.child.kill();
+    let _ = tracked.child.wait();
+    #[cfg(unix)]
+    unsafe {
+        killpg(tracked.pid as i32, 9);
+    }
+}
+
+/// Stops and reaps one tracked child by PID. Returns `true` when found.
+pub fn stop_child(pid: u32) -> bool {
+    let Ok(mut registry) = children_registry().lock() else {
+        return false;
+    };
+    let Some(index) = registry.iter().position(|tracked| tracked.pid == pid) else {
+        return false;
+    };
+    let mut tracked = registry.remove(index);
+    drop(registry);
+    terminate_tracked_child(&mut tracked);
+    true
+}
+
+/// Stops and reaps every tracked child (readiness failure / app exit).
+pub fn stop_all_children() -> usize {
+    let Ok(mut registry) = children_registry().lock() else {
+        return 0;
+    };
+    let count = registry.len();
+    let mut children: Vec<TrackedChild> = registry.drain(..).collect();
+    drop(registry);
+    for child in &mut children {
+        terminate_tracked_child(child);
+    }
+    count
+}
+
+/// Number of children currently tracked by this process.
+pub fn active_child_count() -> usize {
+    children_registry()
+        .lock()
+        .map(|registry| registry.len())
+        .unwrap_or(0)
+}
+
+fn tracked_child_alive(pid: u32) -> bool {
+    let Ok(mut registry) = children_registry().lock() else {
+        return false;
+    };
+    let Some(index) = registry.iter().position(|tracked| tracked.pid == pid) else {
+        return false;
+    };
+    match registry[index].child.try_wait() {
+        Ok(Some(_)) => {
+            registry.remove(index);
+            false
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn probe_llama_health(base_url: &str) -> bool {
+    let Ok(resp) = probe_client().get(format!("{base_url}/health")).send() else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(body) = read_limited_blocking(resp, MAX_PROBE_BODY_BYTES) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|value| value.as_object().is_some())
+        .unwrap_or(false)
+}
+
+fn probe_llama_models(base_url: &str) -> bool {
+    let Ok(resp) = probe_client().get(format!("{base_url}/v1/models")).send() else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(body) = read_limited_blocking(resp, MAX_PROBE_BODY_BYTES) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|value| models_json_is_valid(&value))
+        .unwrap_or(false)
 }
 
 /// Spawns the llama-server engine for a coPPeR GGUF model on `port`
@@ -548,13 +815,16 @@ pub fn spawn_llama_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    spawn_in_kill_on_close_job(&mut cmd)?;
+    let pid = spawn_tracked_child(&mut cmd, "llama-server")?;
     let command = format!(
         "{} -m {} --host 127.0.0.1 --port {port} -c 8192 -ngl 99",
         llama_server.display(),
         model_gguf.display()
     );
-    wait_for_ready(&format!("http://127.0.0.1:{port}"))?;
+    if let Err(err) = wait_for_ready(&format!("http://127.0.0.1:{port}"), Some(pid)) {
+        stop_child(pid);
+        return Err(err);
+    }
     Ok(BackendStartReport {
         mode: "llama_server".to_string(),
         protocol: String::new(),
@@ -592,14 +862,16 @@ pub fn spawn_llama_cpp_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn llama_cpp.server: {e}"))?;
+    let pid = spawn_tracked_child(&mut cmd, "llama_cpp.server")?;
     let command = format!(
         "{} -m llama_cpp.server --model {} --host 127.0.0.1 --port {port} --n_ctx 8192 --n_gpu_layers -1",
         python.display(),
         model_gguf.display()
     );
-    wait_for_ready(&format!("http://127.0.0.1:{port}"))?;
+    if let Err(err) = wait_for_ready(&format!("http://127.0.0.1:{port}"), Some(pid)) {
+        stop_child(pid);
+        return Err(err);
+    }
     Ok(BackendStartReport {
         mode: "llama_cpp_server".to_string(),
         protocol: String::new(),
@@ -634,14 +906,16 @@ pub fn spawn_python_backend(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn local coPPeR Python backend: {e}"))?;
+    let pid = spawn_tracked_child(&mut cmd, "uvicorn")?;
     let command = format!(
         "{} -m uvicorn {} --host 127.0.0.1 --port 8000",
         backend.python.display(),
         backend.uvicorn_app
     );
-    wait_for_port_ready(PROTOCOL_PORT)?;
+    if let Err(err) = wait_for_port_ready(PROTOCOL_PORT) {
+        stop_child(pid);
+        return Err(err);
+    }
     Ok(BackendStartReport {
         mode: "python_backend".to_string(),
         protocol: "started".to_string(),
@@ -655,45 +929,34 @@ pub fn spawn_python_backend(
     })
 }
 
-/// Polls until ANY HTTP answer arrives on the port (the Document Protocol
-/// app has no `/health` route, so even a 404 means uvicorn is up).
+/// Polls `:port/health` until it answers with the coPPeR identity payload
+/// (`app == "copper"`) or the 20 s budget expires.
 pub fn wait_for_port_ready(port: u16) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
     for _attempt in 0..40 {
-        if client
-            .get(format!("http://127.0.0.1:{port}/"))
-            .send()
-            .is_ok()
-        {
+        if protocol_responds(port) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     Err(format!(
-        "server process started but nothing answered on http://127.0.0.1:{port} within 20 seconds"
+        "server process started but no coPPeR identity answered on http://127.0.0.1:{port}/health within 20 seconds"
     ))
 }
 
-/// Polls `http://127.0.0.1:8000/health` then `/v1/models` for up to ~20s
-/// waiting for the freshly spawned engine to answer.
-pub fn wait_for_ready(base_url: &str) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+/// Polls `base_url/health` then `base_url/v1/models` for up to ~20 s waiting
+/// for the freshly spawned engine. Stops early if a tracked child exits.
+pub fn wait_for_ready(base_url: &str, child_pid: Option<u32>) -> Result<(), String> {
     for _attempt in 0..40 {
-        for path in ["/health", "/v1/models"] {
-            let ok = client
-                .get(format!("{base_url}{path}"))
-                .send()
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if ok {
-                return Ok(());
+        if let Some(pid) = child_pid {
+            if !tracked_child_alive(pid) {
+                return Err(format!(
+                    "engine process exited before http://{}/health became ready",
+                    base_url.trim_start_matches("http://")
+                ));
             }
+        }
+        if probe_llama_health(base_url) || probe_llama_models(base_url) {
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
@@ -718,11 +981,14 @@ pub fn wait_for_ready(base_url: &str) -> Result<(), String> {
 /// engine on disk, Mode C returns a clean structured error with zero
 /// internal dev paths.
 pub fn start_local_backend_with_state(state: &AppState) -> Result<BackendStartReport, String> {
+    let _start_guard = start_lock()
+        .lock()
+        .map_err(|_| "backend start mutex poisoned".to_string())?;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
 
     // A chat runtime already serving :8001 or :8000 — report it as online.
     if let Some(port) = detect_llm_port() {
-        let protocol = if port_responds(PROTOCOL_PORT) {
+        let protocol = if protocol_responds(PROTOCOL_PORT) {
             "already_online".to_string()
         } else {
             "unavailable".to_string()
@@ -752,7 +1018,7 @@ pub fn start_local_backend_with_state(state: &AppState) -> Result<BackendStartRe
     let mut commands: Vec<String> = Vec::new();
     let mut details: Vec<String> = Vec::new();
     if let Some(backend) = python_backend {
-        if port_responds(PROTOCOL_PORT) {
+        if protocol_responds(PROTOCOL_PORT) {
             protocol = "already_online".to_string();
         } else {
             match spawn_python_backend(&backend, &state.session_token) {
@@ -1474,9 +1740,12 @@ pub fn install_local_inference_runtime_impl(
     drop(conn);
     if let Some(gguf) = gguf {
         // :8001 when the Document Protocol server occupies :8000, else standalone :8000.
-        let llm_port = llm_port_for(port_responds(PROTOCOL_PORT));
+        let _start_guard = start_lock()
+            .lock()
+            .map_err(|_| "backend start mutex poisoned".to_string())?;
+        let llm_port = llm_port_for(protocol_responds(PROTOCOL_PORT));
         let mut report = spawn_llama_server(&llama_path, &gguf, llm_port)?;
-        report.protocol = if llm_port == LLM_PORT && port_responds(PROTOCOL_PORT) {
+        report.protocol = if llm_port == LLM_PORT && protocol_responds(PROTOCOL_PORT) {
             "already_online".to_string()
         } else {
             "unavailable".to_string()
@@ -1485,7 +1754,7 @@ pub fn install_local_inference_runtime_impl(
     }
     Ok(BackendStartReport {
         mode: "llama_server".to_string(),
-        protocol: if port_responds(PROTOCOL_PORT) {
+        protocol: if protocol_responds(PROTOCOL_PORT) {
             "already_online".to_string()
         } else {
             "unavailable".to_string()

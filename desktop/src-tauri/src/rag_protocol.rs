@@ -1375,31 +1375,44 @@ pub fn search_documents(
     search_chunks(&conn, &query, limit.unwrap_or(6))
 }
 
+/// `Some(base_url)` only when `:8000/health` answers with the coPPeR
+/// identity payload (`app == "copper"`). An arbitrary local HTTP server on
+/// the port is never trusted as the Document Protocol backend.
 async fn detect_backend(client: &reqwest::Client) -> Option<String> {
-    for port in [8000u16, 8001] {
-        let url = format!("http://127.0.0.1:{port}/");
-        if client.get(&url).send().await.is_ok() {
-            return Some(format!("http://127.0.0.1:{port}"));
-        }
+    let url = "http://127.0.0.1:8000/health";
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
-    None
+    let value = read_json_limited(resp, crate::backend_runtime::MAX_PROBE_BODY_BYTES)
+        .await
+        .ok()?;
+    if crate::backend_runtime::copper_health_json(&value) {
+        Some("http://127.0.0.1:8000".to_string())
+    } else {
+        None
+    }
 }
 
-/// Discovers the LLM chat runtime base URL. Only ports serving an
-/// OpenAI-compatible `/v1/models` endpoint are accepted, so the Document
+/// Discovers the LLM chat runtime base URL. Only ports serving a valid
+/// OpenAI-compatible `/v1/models` JSON schema are accepted, so the Document
 /// Protocol server on :8000 is never mistaken for a chat engine. :8001
 /// (dedicated GGUF engine beside the protocol server) is preferred, then
 /// :8000 (standalone GGUF mode on public user machines).
 async fn detect_llm_backend(client: &reqwest::Client) -> Option<String> {
     for port in [8001u16, 8000] {
         let url = format!("http://127.0.0.1:{port}/v1/models");
-        if client
-            .get(&url)
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-        {
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(value) = read_json_limited(resp, crate::backend_runtime::MAX_PROBE_BODY_BYTES).await
+        else {
+            continue;
+        };
+        if crate::backend_runtime::models_json_is_valid(&value) {
             return Some(format!("http://127.0.0.1:{port}"));
         }
     }

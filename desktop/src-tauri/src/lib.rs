@@ -50,6 +50,8 @@ impl AppState {
             .map_err(|e| format!("cannot init model tables: {e}"))?;
         rag_protocol::init_rag_tables(&conn).map_err(|e| format!("cannot init RAG tables: {e}"))?;
 
+        // CSPRNG material: `Uuid::new_v4()` draws from the OS random source
+        // (`getrandom`) on every call.
         let session_token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -84,9 +86,88 @@ pub fn apply_sqlite_pragmas(conn: &Connection) -> Result<(), String> {
 }
 
 fn local_app_data_dir() -> Result<PathBuf, String> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_string())
+    backend_runtime::validated_env_dir("LOCALAPPDATA")
+}
+
+/* ------------------------------------------------------------------ */
+/* Single-instance lock                                                */
+/* ------------------------------------------------------------------ */
+
+/// Held for the lifetime of the process. Dropping releases the Win32 mutex
+/// or removes the Unix lockfile.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(not(target_os = "windows"))]
+    path: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Acquires a process-wide single-instance lock. Returns `Err` when another
+/// coPPeR Desktop process already owns `name`.
+#[cfg(target_os = "windows")]
+pub fn acquire_single_instance_lock(name: &str) -> Result<SingleInstanceGuard, String> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(None, true, windows::core::PCWSTR(wide.as_ptr())) }
+        .map_err(|e| format!("cannot create single-instance mutex: {e}"))?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err("another coPPeR Desktop instance is already running".to_string());
+    }
+    Ok(SingleInstanceGuard { handle })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn acquire_single_instance_lock(name: &str) -> Result<SingleInstanceGuard, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = std::env::temp_dir().join(format!("{safe}.lock"));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path);
+    match created {
+        Ok(mut handle) => {
+            let _ = write!(handle, "{}", std::process::id());
+            Ok(SingleInstanceGuard { path })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("another coPPeR Desktop instance is already running".to_string())
+        }
+        Err(err) => Err(format!("cannot create single-instance lock: {err}")),
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -117,21 +198,56 @@ pub struct BackendStatus {
     pub needs_llm_engine: bool,
 }
 
-async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
-    let url = format!("http://127.0.0.1:{port}/");
-    client.get(&url).send().await.ok()?;
-    // Any HTTP answer means the uvicorn server is up.
-    Some(())
+async fn read_limited_async(mut resp: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > cap {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Some(body),
+            Err(_) => return None,
+        }
+    }
 }
 
-/// `true` when an OpenAI-compatible `/v1/models` endpoint answers 200 on
-/// the port: a real LLM chat runtime (llama-server, llama_cpp.server, …).
+/// `Some(())` only when `:port/health` answers with the coPPeR identity
+/// payload (`app == "copper"`).
+async fn probe_port(client: &reqwest::Client, port: u16) -> Option<()> {
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_limited_async(resp, backend_runtime::MAX_PROBE_BODY_BYTES).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    backend_runtime::copper_health_json(&value).then_some(())
+}
+
+/// `true` only when an OpenAI-compatible `/v1/models` endpoint answers 200
+/// with a valid model-list JSON schema on the port.
 async fn probe_llm(client: &reqwest::Client, port: u16) -> bool {
-    client
+    let Ok(resp) = client
         .get(format!("http://127.0.0.1:{port}/v1/models"))
         .send()
         .await
-        .map(|r| r.status().is_success())
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(body) = read_limited_async(resp, backend_runtime::MAX_PROBE_BODY_BYTES).await else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|value| backend_runtime::models_json_is_valid(&value))
         .unwrap_or(false)
 }
 
@@ -145,10 +261,10 @@ async fn get_backend_status(state: tauri::State<'_, AppState>) -> Result<Backend
         let conn = state.db.lock().ok();
         backend_runtime::engine_availability(conn.as_deref())
     };
-    // Document Protocol role: ANY HTTP answer on :8000 (the protocol app
-    // exposes no /health route).
+    // Document Protocol role: `:8000/health` must identify as coPPeR
+    // (`app == "copper"`), not any arbitrary local HTTP server.
     let protocol_online = probe_port(&client, 8000).await.is_some();
-    // LLM chat role: an OpenAI-compatible /v1/models on :8001 (dedicated
+    // LLM chat role: a valid `/v1/models` schema on :8001 (dedicated
     // GGUF engine beside the protocol server) or :8000 (standalone).
     let llm_port = if probe_llm(&client, 8001).await {
         Some(8001)
@@ -254,6 +370,11 @@ fn set_overlay_hidden(app: AppHandle, hidden: bool) {
 /* ------------------------------------------------------------------ */
 
 pub fn run() {
+    let _instance_guard = acquire_single_instance_lock("Local\\coPPeR-Desktop-SingleInstance")
+        .unwrap_or_else(|err| {
+            eprintln!("coPPeR Desktop cannot start: {err}");
+            std::process::exit(0);
+        });
     let state = AppState::new().expect("failed to initialise coPPeR Desktop state");
 
     tauri::Builder::default()
@@ -295,8 +416,16 @@ pub fn run() {
             webview2_hooks::install_webview2_hooks(app.handle())?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running coPPeR Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building coPPeR Desktop")
+        .run(|_app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                backend_runtime::stop_all_children();
+            }
+        });
 }
 
 /* ------------------------------------------------------------------ */

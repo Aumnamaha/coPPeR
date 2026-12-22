@@ -13,6 +13,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -291,7 +292,7 @@ if _HAS_FASTAPI:
                 raise HTTPException(
                     status_code=404, detail=f"file not found: {req.path}"
                 )
-            return _protocol_jsonable(inspect_document(p))
+            return _protocol_jsonable(await asyncio.to_thread(inspect_document, p))
 
         @protocol_app.post("/api/protocol/apply", response_model=dict[str, Any])
         async def protocol_apply(req: ProtocolApplyRequest) -> dict[str, Any]:
@@ -311,7 +312,8 @@ if _HAS_FASTAPI:
                     status_code=404, detail=f"file not found: {req.path}"
                 )
             try:
-                result = apply_safe_edit(
+                result = await asyncio.to_thread(
+                    apply_safe_edit,
                     p,
                     req.edit_spec,
                     backup_dir=req.backup_dir,

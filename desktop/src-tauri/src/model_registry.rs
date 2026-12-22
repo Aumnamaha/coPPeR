@@ -382,16 +382,12 @@ pub fn detect_copper_base(state: &AppState) -> Option<PathBuf> {
         }
     }
     for var in ["APPDATA", "LOCALAPPDATA"] {
-        if let Ok(root) = std::env::var(var) {
-            dirs.push(
-                Path::new(&root)
-                    .join("com.aumnamaha.copperdesktop")
-                    .join("models"),
-            );
+        if let Ok(root) = crate::backend_runtime::validated_env_dir(var) {
+            dirs.push(root.join("com.aumnamaha.copperdesktop").join("models"));
         }
     }
-    if let Ok(root) = std::env::var("USERPROFILE") {
-        dirs.push(Path::new(&root).join("Downloads"));
+    if let Ok(root) = crate::backend_runtime::validated_env_dir("USERPROFILE") {
+        dirs.push(root.join("Downloads"));
     }
     dirs.push(state.repo_root.join("exports"));
     dirs.push(state.repo_root.join("checkpoints"));
@@ -667,10 +663,10 @@ pub fn list_installed_models(conn: &Connection) -> Vec<InstalledModel> {
 
 /// Recursively scans `%USERPROFILE%\.lmstudio\models` for `.gguf` files.
 pub fn scan_lmstudio_models_dir() -> Vec<InstalledModel> {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
+    let Ok(profile) = crate::backend_runtime::validated_env_dir("USERPROFILE") else {
         return Vec::new();
     };
-    let root = PathBuf::from(profile).join(".lmstudio").join("models");
+    let root = profile.join(".lmstudio").join("models");
     let mut found = Vec::new();
     collect_gguf_files(&root, &mut found, 4);
     found

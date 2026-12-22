@@ -31,7 +31,7 @@ import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -754,7 +754,8 @@ def create_backup(
     src = validate_workspace_path(path, label="document path")
     if not src.exists():
         raise FileNotFoundError(f"cannot back up missing file: {src}")
-    day = date_str or date.today().isoformat()
+    # UTC date, matching Rust `today_date()` in rag_protocol.rs.
+    day = date_str or datetime.now(UTC).date().isoformat()
     dest_dir = (
         validate_backup_dir(backup_dir)
         if backup_dir is not None

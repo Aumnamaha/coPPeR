@@ -185,10 +185,10 @@ class TestCreateBackup:
         assert backup.exists()
 
     def test_default_date_is_today(self, md_file: Path):
-        from datetime import date
+        from datetime import UTC, datetime
 
         backup = create_backup(md_file)
-        today = date.today().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         assert today in backup.name
 
 

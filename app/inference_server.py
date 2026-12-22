@@ -8,6 +8,7 @@ Binds to 127.0.0.1:8088 with endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
@@ -1061,7 +1062,7 @@ async def api_capture() -> dict[str, Any]:
         except ImportError:  # imported as a top-level module
             from editor_bridge import capture_highlighted_selection
 
-        result = capture_highlighted_selection()
+        result = await asyncio.to_thread(capture_highlighted_selection)
         selection_text = result.get("wrapped_document", "")
         return {
             "selection": selection_text,
@@ -1104,7 +1105,7 @@ async def api_apply(req: dict[str, str], request: Request) -> dict[str, Any]:
         except ImportError:  # imported as a top-level module
             from editor_bridge import apply_selection_replacement
 
-        ok = apply_selection_replacement(text)
+        ok = await asyncio.to_thread(apply_selection_replacement, text)
         return {"success": bool(ok)}
     except HTTPException:
         raise
@@ -1421,7 +1422,7 @@ async def api_protocol_inspect(req: ProtocolInspectRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
-    return _protocol_jsonable(inspect_document(p))
+    return _protocol_jsonable(await asyncio.to_thread(inspect_document, p))
 
 
 @app.post("/api/protocol/apply", response_model=dict[str, Any])
@@ -1441,7 +1442,8 @@ async def api_protocol_apply(req: ProtocolApplyRequest) -> dict[str, Any]:
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"file not found: {req.path}")
     try:
-        result = apply_safe_edit(
+        result = await asyncio.to_thread(
+            apply_safe_edit,
             p,
             req.edit_spec,
             backup_dir=req.backup_dir,
