@@ -195,14 +195,12 @@ pub mod com {
     use tauri::{Emitter, Manager};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2DownloadStartingEventHandler,
-        ICoreWebView2FrameNavigationStartingEventHandler,
         ICoreWebView2NavigationStartingEventHandler, ICoreWebView2NewWindowRequestedEventHandler,
         ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2_4,
     };
     use webview2_com::{
-        take_pwstr, DownloadStartingEventHandler, FrameNavigationStartingEventHandler,
-        NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-        WebMessageReceivedEventHandler,
+        take_pwstr, DownloadStartingEventHandler, NavigationStartingEventHandler,
+        NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
     };
     use windows::core::{Interface, PWSTR};
 
@@ -294,28 +292,6 @@ pub mod com {
                         serde_json::json!({ "url": url }),
                     );
                 }
-            }
-            Ok(())
-        }))
-    }
-
-    /// `FrameNavigationStarting` handler factory for child frames: reports
-    /// frame-level navigation attempts without cancelling them.
-    pub fn frame_navigation_starting_handler(
-        app: tauri::AppHandle,
-    ) -> ICoreWebView2FrameNavigationStartingEventHandler {
-        FrameNavigationStartingEventHandler::create(Box::new(move |_frame, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            unsafe {
-                let mut uri = PWSTR::null();
-                args.Uri(&mut uri)?;
-                let url = take_pwstr(uri);
-                let _ = app.emit(
-                    "copper://frame-navigation",
-                    serde_json::json!({ "url": url }),
-                );
             }
             Ok(())
         }))
