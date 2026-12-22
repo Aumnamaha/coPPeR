@@ -75,6 +75,7 @@ build/pyinstaller/
 *.spec
 
 # Desktop app (Tauri v2 + React)
+.vs/
 desktop/node_modules/
 desktop/dist/
 desktop/src-tauri/target/

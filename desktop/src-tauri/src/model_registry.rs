@@ -890,20 +890,14 @@ fn finalize_installed_base(
 /// Finds a usable local chat GGUF (for example an LM Studio download) to use
 /// as the base model when no coPPeR weights exist anywhere.
 pub fn detect_fallback_gguf() -> Option<PathBuf> {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
-        return None;
-    };
+    let profile = std::env::var_os("USERPROFILE")?;
     let mut files = Vec::new();
     collect_gguf_files(
         &PathBuf::from(&profile).join(".lmstudio").join("models"),
         &mut files,
         5,
     );
-    collect_gguf_files(
-        &PathBuf::from(&profile).join("Downloads"),
-        &mut files,
-        3,
-    );
+    collect_gguf_files(&PathBuf::from(&profile).join("Downloads"), &mut files, 3);
     files.retain(|path| {
         let name = path
             .file_name()
