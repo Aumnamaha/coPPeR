@@ -78,6 +78,9 @@ pub struct PendingTab {
     pub enqueued_ms: u128,
 }
 
+/// Maximum number of pending tabs buffered before new requests are dropped.
+pub const MAX_PENDING_TABS: usize = 64;
+
 /// Thread-safe queue bridging the WebView2 COM callback thread and the
 /// deferred tab-spawn worker (off-callback spawn requirement).
 #[derive(Debug, Default)]
@@ -86,13 +89,20 @@ pub struct DeferredTabQueue {
 }
 
 impl DeferredTabQueue {
-    pub fn push(&self, url: String) {
+    /// Enqueue a tab. Returns `false` when the queue is full and the
+    /// request is dropped to keep memory bounded under flood.
+    pub fn push(&self, url: String) -> bool {
         if let Ok(mut queue) = self.pending.lock() {
+            if queue.len() >= MAX_PENDING_TABS {
+                return false;
+            }
             queue.push_back(PendingTab {
                 url,
                 enqueued_ms: now_ms(),
             });
+            return true;
         }
+        false
     }
 
     pub fn drain(&self) -> Vec<PendingTab> {

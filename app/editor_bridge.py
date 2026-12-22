@@ -245,15 +245,18 @@ def _write_clipboard_unicode(text: str) -> bool:
         return False
 
     ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        return False
     try:
-        if not ptr:
-            return False
         ctypes.memmove(ptr, encoded, size)
     finally:
         kernel32.GlobalUnlock(handle)
 
     result = user32.SetClipboardData(CF_UNICODETEXT, handle)
     # SetClipboardData takes ownership of the handle on success
+    if not result:
+        kernel32.GlobalFree(handle)
     return result is not None
 
 
@@ -411,14 +414,15 @@ def apply_selection_replacement(
     try:
         if not user32.OpenClipboard(0):
             return False
-
         try:
             user32.EmptyClipboard()
             ok = _write_clipboard_unicode(replacement_text)
-            return ok
         finally:
             user32.CloseClipboard()
     except (OSError, AttributeError):
+        return False
+
+    if not ok:
         return False
 
     if not paste_back:

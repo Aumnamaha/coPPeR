@@ -40,6 +40,22 @@ from editor_bridge import (
 # ---------------------------------------------------------------------------
 
 SERVER_URL = "http://127.0.0.1:8088"
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True only for http(s) URLs whose host is loopback."""
+    try:
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit(url.strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 HOTKEY_ID = 1
 MOD_CONTROL = 0x0002
 MOD_ALT = 0x0001
@@ -285,6 +301,13 @@ class CopperOverlay:
 
     def _on_generate(self) -> None:
         """Call the inference server to generate a fix."""
+        # Loopback-only guard: never send editor payloads off-machine.
+        if not _is_loopback_url(SERVER_URL):
+            self._result_text.config(state="normal")
+            self._result_text.delete(1.0, tk.END)
+            self._result_text.insert(tk.END, "[FAIL] SERVER_URL must be loopback")
+            self._result_text.config(state="disabled")
+            return
         instruction = self._instr_entry.get().strip()
         if not instruction and not self._selected_text:
             return  # Nothing to do
@@ -307,7 +330,8 @@ class CopperOverlay:
                     "X-coPPeR-Token": os.environ.get("COPPER_SESSION_TOKEN", ""),
                     "Content-Type": "application/json",
                 },
-                timeout=30,
+                timeout=(5, 15),
+                allow_redirects=False,
             )
             if resp.status_code != 200:
                 detail = ""
@@ -325,6 +349,10 @@ class CopperOverlay:
                 self._result_text.config(state="disabled")
                 return
 
+            if resp.is_redirect or 300 <= resp.status_code < 400:
+                raise ValueError("server returned a redirect")
+            if len(resp.content) > 4 * 1024 * 1024:
+                raise ValueError("server response exceeds 4 MB cap")
             data = resp.json()
             self._result_text.config(state="normal")
             self._result_text.delete(1.0, tk.END)
@@ -504,22 +532,28 @@ def main() -> None:
     # Bind WM_DESTROY to cleanup
     def on_closing() -> None:
         _unregister_hotkey()
+        # Drain any pending update threads before destroying
+        try:
+            overlay.root.after_cancel(overlay._after_id) if hasattr(overlay, "_after_id") else None
+        except Exception:  # noqa: BLE001
+            pass
         overlay.root.destroy()
 
     overlay.root.protocol("WM_DELETE_WINDOW", on_closing)
 
-    # Start a thread to periodically update editor context
+    # Start a single background thread to periodically update editor context.
+    # The thread sleeps between updates instead of scheduling new threads,
+    # avoiding unbounded thread creation on long-running sessions.
     def _update_loop() -> None:
+        import time as _time
+
         while True:
             try:
                 ctx = get_active_window_context()
-                overlay.update_editor_info(ctx)
+                overlay.root.after(0, lambda c=ctx: overlay.update_editor_info(c))
             except Exception:  # noqa: BLE001, S110
                 pass
-            overlay.root.after(
-                2000, lambda: threading.Thread(target=_update_loop).start()
-            )
-            break  # Only start one background loop
+            _time.sleep(2)
 
     threading.Thread(target=_update_loop, daemon=True).start()
 
