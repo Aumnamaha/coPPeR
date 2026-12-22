@@ -780,6 +780,7 @@ fn spawn_isolated_process(cmd: &mut Command, label: &str) -> Result<std::process
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {label}: {e}"))?;
