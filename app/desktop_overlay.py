@@ -47,8 +47,10 @@ def _is_loopback_url(url: str) -> bool:
     try:
         import urllib.parse
 
-        parsed = urllib.parse.urlsplit(url.strip())
+        parsed = urllib.parse.urlparse(url.strip())
         if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.username is not None or parsed.password is not None:
             return False
         host = (parsed.hostname or "").lower()
         return host in ("127.0.0.1", "localhost", "::1")
@@ -332,6 +334,7 @@ class CopperOverlay:
                 },
                 timeout=(5, 15),
                 allow_redirects=False,
+                stream=True,
             )
             if resp.status_code != 200:
                 detail = ""
@@ -351,9 +354,23 @@ class CopperOverlay:
 
             if resp.is_redirect or 300 <= resp.status_code < 400:
                 raise ValueError("server returned a redirect")
-            if len(resp.content) > 4 * 1024 * 1024:
-                raise ValueError("server response exceeds 4 MB cap")
-            data = resp.json()
+            # Stream the response body with a 4 MiB cap to avoid buffering
+            # unbounded data in memory.
+            chunks: list[bytes] = []
+            total = 0
+            max_bytes = 4 * 1024 * 1024
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    resp.close()
+                    raise ValueError("server response exceeds 4 MB cap")
+                chunks.append(chunk)
+            raw_body = b"".join(chunks)
+            resp.close()
+            import json as _json
+            data = _json.loads(raw_body.decode("utf-8"))
             self._result_text.config(state="normal")
             self._result_text.delete(1.0, tk.END)
             result_str = data.get("result", "")
