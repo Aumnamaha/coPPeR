@@ -223,7 +223,9 @@ class TestApiModelsEndpoints:
         )
         assert resp.status_code == 200
         data = resp.json()
-        assert data["active_profile"]["endpoint_url"] == "http://127.0.0.1:8080/v1/custom"
+        assert (
+            data["active_profile"]["endpoint_url"] == "http://127.0.0.1:8080/v1/custom"
+        )
 
     def test_arc_bundle_endpoint(self, clean_workspace):
         resp = self.client.post(

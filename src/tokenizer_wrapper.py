@@ -301,9 +301,7 @@ def save_tokenizer(
     }
     if config_overrides:
         cfg.update(config_overrides)
-    atomic_write_text(
-        out_dir / "tokenizer_config.json", json.dumps(cfg, indent=2)
-    )
+    atomic_write_text(out_dir / "tokenizer_config.json", json.dumps(cfg, indent=2))
 
 
 def load_tokenizer(path: str | Path) -> CopperTokenizer:

@@ -451,9 +451,7 @@ def _build_screen_aware_prompt(
         {
             "role": "user",
             "content": (
-                "USER_INSTRUCTION_BEGIN\n"
-                f"{instruction}\n"
-                "USER_INSTRUCTION_END"
+                "USER_INSTRUCTION_BEGIN\n" f"{instruction}\n" "USER_INSTRUCTION_END"
             ),
         },
     ]
@@ -582,12 +580,12 @@ def _post_json_limited(url: str, payload: dict[str, Any]) -> dict[str, Any]:
         stream=True,
     ) as resp:
         if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
-            raise HTTPException(
-                status_code=502, detail="proxy redirect refused"
-            )
+            raise HTTPException(status_code=502, detail="proxy redirect refused")
         resp.raise_for_status()
         headers = getattr(resp, "headers", None) or {}
-        declared_length = headers.get("Content-Length") if hasattr(headers, "get") else None
+        declared_length = (
+            headers.get("Content-Length") if hasattr(headers, "get") else None
+        )
         if declared_length is not None:
             try:
                 if int(declared_length) > _MAX_PROXY_RESPONSE_BYTES:
@@ -1359,8 +1357,7 @@ async def api_select_model(req: ProfileSelectRequest) -> dict[str, Any]:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Unsupported runtime switch for backend "
-                f"'{profile.get('backend')}'"
+                "Unsupported runtime switch for backend " f"'{profile.get('backend')}'"
             ),
         )
     try:

@@ -641,9 +641,7 @@ def export_gguf(
     # (_name_or_path, architectures, model_type, torch_dtype, ...) are kept.
     hf_config.update(config.to_dict())
 
-    atomic_write_text(
-        hf_dir / "config.json", json.dumps(hf_config, indent=2) + "\n"
-    )
+    atomic_write_text(hf_dir / "config.json", json.dumps(hf_config, indent=2) + "\n")
 
     atomic_write_bytes(
         hf_dir / "tokenizer.json",

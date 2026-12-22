@@ -279,7 +279,9 @@ class TestSyntheticTeacherContent:
         import requests
 
         monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
-        args = type("A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10})()
+        args = type(
+            "A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10}
+        )()
         assert gsd._teacher_content(args, 0) is None
 
     def test_returns_none_on_oversized(self, monkeypatch):
@@ -301,7 +303,9 @@ class TestSyntheticTeacherContent:
         import requests
 
         monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
-        args = type("A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10})()
+        args = type(
+            "A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10}
+        )()
         assert gsd._teacher_content(args, 0) is None
 
     def test_returns_content_on_success(self, monkeypatch):
@@ -326,41 +330,49 @@ class TestSyntheticTeacherContent:
         import requests
 
         monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
-        args = type("A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10})()
+        args = type(
+            "A", (), {"endpoint": "http://host/v1", "model": "m", "timeout": 10}
+        )()
         assert gsd._teacher_content(args, 0) is not None
 
     def test_bad_endpoint_returns_none(self, monkeypatch):
         import scripts.generate_synthetic_docs as gsd
 
-        args = type("A", (), {"endpoint": "ftp://host/v1", "model": "m", "timeout": 10})()
+        args = type(
+            "A", (), {"endpoint": "ftp://host/v1", "model": "m", "timeout": 10}
+        )()
         assert gsd._teacher_content(args, 0) is None
 
 
 class TestSourceGuardsPhase4B:
     def test_train_copper_weights_only_true(self):
         src = (ROOT / "scripts" / "train_copper.py").read_text(encoding="utf-8")
-        assert "torch.load(ckpt_path / \"trainer_state.pt\", weights_only=True)" in src
+        assert 'torch.load(ckpt_path / "trainer_state.pt", weights_only=True)' in src
         assert "weights_only=False" not in src
 
     def test_evaluate_copper_atomic_write(self):
         src = (ROOT / "scripts" / "evaluate_copper.py").read_text(encoding="utf-8")
         assert "atomic_write_text(out_path, json.dumps(report, indent=2)" in src
-        assert "with open(str(out_path), \"w\"" not in src
+        assert 'with open(str(out_path), "w"' not in src
 
     def test_build_windows_safe_rmtree_present(self):
         src = (ROOT / "scripts" / "build_windows_app.py").read_text(encoding="utf-8")
         assert "def _safe_rmtree" in src
-        assert "_safe_rmtree(dist_dir, root / \"dist\")" in src
+        assert '_safe_rmtree(dist_dir, root / "dist")' in src
 
     def test_generate_protocol_redirect_and_cap(self):
-        src = (ROOT / "scripts" / "generate_protocol_sft.py").read_text(encoding="utf-8")
+        src = (ROOT / "scripts" / "generate_protocol_sft.py").read_text(
+            encoding="utf-8"
+        )
         assert "allow_redirects=False" not in src  # uses urllib opener, not requests
         assert "MAX_TEACHER_RESPONSE_BYTES" in src
         assert "_NoRedirectHandler" in src
         assert "resp.read(MAX_TEACHER_RESPONSE_BYTES + 1)" in src
 
     def test_generate_synthetic_redirect_and_cap(self):
-        src = (ROOT / "scripts" / "generate_synthetic_docs.py").read_text(encoding="utf-8")
+        src = (ROOT / "scripts" / "generate_synthetic_docs.py").read_text(
+            encoding="utf-8"
+        )
         assert "allow_redirects=False" in src
         assert "MAX_TEACHER_RESPONSE_BYTES" in src
 

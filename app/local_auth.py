@@ -139,10 +139,7 @@ def install_local_auth_middleware(app: Any) -> None:
                 {"detail": "missing or invalid session token"}, status_code=401
             )
 
-        protected_route = (
-            path.startswith(("/api/", "/v1/"))
-            or path == "/edit/stream"
-        )
+        protected_route = path.startswith(("/api/", "/v1/")) or path == "/edit/stream"
         if protected_route and method in ("POST", "PUT", "PATCH"):
             content_length = request.headers.get("content-length")
             has_body = (content_length not in (None, "0")) or bool(
@@ -150,7 +147,10 @@ def install_local_auth_middleware(app: Any) -> None:
             )
             if has_body:
                 media_type = (
-                    request.headers.get("content-type", "").split(";")[0].strip().lower()
+                    request.headers.get("content-type", "")
+                    .split(";")[0]
+                    .strip()
+                    .lower()
                 )
                 if media_type != "application/json":
                     return JSONResponse(

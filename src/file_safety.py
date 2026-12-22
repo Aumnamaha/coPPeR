@@ -29,9 +29,7 @@ def read_bytes_capped(path: str | Path, max_bytes: int) -> bytes:
     return data
 
 
-def read_text_capped(
-    path: str | Path, max_bytes: int, encoding: str = "utf-8"
-) -> str:
+def read_text_capped(path: str | Path, max_bytes: int, encoding: str = "utf-8") -> str:
     """Read UTF-8 text from a file after enforcing a byte-size cap."""
     return read_bytes_capped(path, max_bytes).decode(encoding)
 
@@ -71,8 +69,6 @@ def atomic_write_bytes(target: str | Path, data: bytes) -> None:
         f.flush()
 
 
-def atomic_write_text(
-    target: str | Path, text: str, encoding: str = "utf-8"
-) -> None:
+def atomic_write_text(target: str | Path, text: str, encoding: str = "utf-8") -> None:
     """Write text to *target* atomically (temp file + fsync + replace)."""
     atomic_write_bytes(target, text.encode(encoding))

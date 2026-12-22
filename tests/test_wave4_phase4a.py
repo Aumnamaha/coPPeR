@@ -57,23 +57,23 @@ class TestFileSafetyHelpers:
 class TestModelLoadingAndSaveSourceGuards:
     def test_save_pretrained_is_atomic(self):
         src = (SRC / "model.py").read_text(encoding="utf-8")
-        assert "with atomic_temp_path(save_dir / \"model.safetensors\")" in src
-        assert "atomic_write_text(\n            save_dir / \"config.json\"" in src
-        assert "open(save_dir / \"config.json\", \"w\"" not in src
+        assert 'with atomic_temp_path(save_dir / "model.safetensors")' in src
+        assert 'atomic_write_text(\n            save_dir / "config.json"' in src
+        assert 'open(save_dir / "config.json", "w"' not in src
 
     def test_checkpoint_config_reads_are_capped(self):
         src = (SRC / "model.py").read_text(encoding="utf-8")
         assert "MAX_CONFIG_BYTES" in src
         assert "read_text_capped(cfg_path, MAX_CONFIG_BYTES)" in src
-        assert "read_text_capped(load_dir / \"config.json\", MAX_CONFIG_BYTES)" in src
+        assert 'read_text_capped(load_dir / "config.json", MAX_CONFIG_BYTES)' in src
 
     def test_export_gguf_is_atomic(self):
         src = (ROOT / "scripts" / "export_gguf.py").read_text(encoding="utf-8")
         assert "atomic_temp_path(gguf_path)" in src
-        assert "atomic_temp_path(hf_dir / \"model.safetensors\")" in src
-        assert "atomic_write_text(\n        hf_dir / \"config.json\"" in src
-        assert "atomic_write_bytes(\n        hf_dir / \"tokenizer.json\"" in src
-        assert "open(str(gguf_path), \"wb\")" not in src
+        assert 'atomic_temp_path(hf_dir / "model.safetensors")' in src
+        assert 'atomic_write_text(\n        hf_dir / "config.json"' in src
+        assert 'atomic_write_bytes(\n        hf_dir / "tokenizer.json"' in src
+        assert 'open(str(gguf_path), "wb")' not in src
 
     def test_tokenizer_wrapper_uses_explicit_validation(self):
         src = (SRC / "tokenizer_wrapper.py").read_text(encoding="utf-8")
@@ -180,8 +180,6 @@ class TestModelSaveAndLoadBehavior:
                 json.dumps({"hidden_size": 8}) + " " * 64, encoding="utf-8"
             )
             with pytest.raises(ValueError):
-                model_mod.CopperForCausalLM.from_pretrained(
-                    tmp_path, device="cpu"
-                )
+                model_mod.CopperForCausalLM.from_pretrained(tmp_path, device="cpu")
         finally:
             model_mod.MAX_CONFIG_BYTES = original

@@ -32,9 +32,9 @@ def _safe_rmtree(target: Path, allowed_root: Path) -> bool:
     target = Path(target)
     try:
         root_resolved = Path(allowed_root).resolve()
-        is_reparse = target.is_symlink() or getattr(
-            target, "is_junction", lambda: False
-        )()
+        is_reparse = (
+            target.is_symlink() or getattr(target, "is_junction", lambda: False)()
+        )
         if is_reparse:
             print("[FAIL] Refusing to delete reparse point: " + str(target))
             return False
@@ -405,7 +405,9 @@ def cmd_build(root: Path) -> int:
     )
 
     # Clean previous build artifacts (dist/coPPeR and spec)
-    if (dist_dir.exists() or dist_dir.is_symlink()) and not _safe_rmtree(dist_dir, root / "dist"):
+    if (dist_dir.exists() or dist_dir.is_symlink()) and not _safe_rmtree(
+        dist_dir, root / "dist"
+    ):
         print("[FAIL] Refusing unsafe dist cleanup. Aborting build.")
         return 1
     spec_path.unlink(missing_ok=True)
@@ -658,9 +660,7 @@ def cmd_build(root: Path) -> int:
             else:
                 rc = proc.returncode
                 _stderr_file.seek(0)
-                stderr_text = _stderr_file.read(65536).decode(
-                    "utf-8", errors="replace"
-                )
+                stderr_text = _stderr_file.read(65536).decode("utf-8", errors="replace")
                 print(
                     "[FAIL] coPPeR.exe exited with code "
                     + str(rc)

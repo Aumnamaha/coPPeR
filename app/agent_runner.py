@@ -66,6 +66,7 @@ MAX_INSTRUCTION_BYTES = 10_000
 MAX_TITLE_BYTES = 200
 MAX_AGENTS_PER_JOB = 8
 
+
 @dataclass
 class AgentTaskState:
     """Tracks the state of a single sub-agent within a job."""
@@ -246,7 +247,10 @@ class MultiAgentWorkRunner:
         """Enforce legal job status transitions (caller holds lock)."""
         if new_status not in self._LEGAL_TRANSITIONS.get(job.status, set()):
             raise ValueError(
-                "Illegal state transition: " + job.status.value + " -> " + new_status.value
+                "Illegal state transition: "
+                + job.status.value
+                + " -> "
+                + new_status.value
             )
         job.status = new_status
 
@@ -348,7 +352,9 @@ class MultiAgentWorkRunner:
                 if j.status in (JobStatus.PENDING, JobStatus.RUNNING)
             )
             if active >= MAX_CONCURRENT_JOBS:
-                raise ValueError("too many concurrent jobs (max " + str(MAX_CONCURRENT_JOBS) + ")")
+                raise ValueError(
+                    "too many concurrent jobs (max " + str(MAX_CONCURRENT_JOBS) + ")"
+                )
 
             job_id = "job-" + uuid.uuid4().hex[:12]
             job = WorkJob(
@@ -378,9 +384,7 @@ class MultiAgentWorkRunner:
             try:
                 self._transition(job, JobStatus.RUNNING)
             except ValueError:
-                raise ValueError(
-                    "Cannot run job in status '" + job.status.value + "'."
-                )
+                raise ValueError("Cannot run job in status '" + job.status.value + "'.")
 
         def _run_agent(name: str, state: AgentTaskState) -> tuple[str, Any]:
             """Run a single agent and update its state."""
@@ -406,9 +410,7 @@ class MultiAgentWorkRunner:
         max_workers = max(max_workers, 1)
 
         try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=max_workers
-            ) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
                     pool.submit(_run_agent, name, job.agent_states[name]): name
                     for name in job.agents_subset
@@ -461,10 +463,10 @@ class MultiAgentWorkRunner:
         with self._lock:
             if job_id in self._cancelled or job.status == JobStatus.CANCELLED:
                 job.status = JobStatus.CANCELLED
-            elif all(
-                s.status == AgentStatus.FAILED
-                for s in job.agent_states.values()
-            ) and job.agent_states:
+            elif (
+                all(s.status == AgentStatus.FAILED for s in job.agent_states.values())
+                and job.agent_states
+            ):
                 try:
                     self._transition(job, JobStatus.FAILED)
                 except ValueError:

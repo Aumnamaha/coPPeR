@@ -802,7 +802,9 @@ class TestWave2Phase2CGuards:
         report = dp.inspect_document(p)
         assert report.editable is False
         assert report.refusal_reason == "file_too_large"
-        result = dp.apply_safe_edit(p, {"operation": "replace", "find": "x", "replace": "y"})
+        result = dp.apply_safe_edit(
+            p, {"operation": "replace", "find": "x", "replace": "y"}
+        )
         assert result.status == "refused_file_too_large"
         assert p.read_text(encoding="utf-8").startswith("xxxx")  # untouched
 
@@ -813,7 +815,9 @@ class TestWave2Phase2CGuards:
         report = inspect_document(p)
         assert report.editable is False
         assert report.refusal_reason == "magic_byte_mismatch"
-        result = apply_safe_edit(p, {"operation": "replace", "find": "PDF", "replace": "X"})
+        result = apply_safe_edit(
+            p, {"operation": "replace", "find": "PDF", "replace": "X"}
+        )
         assert result.status == "refused_magic_byte_mismatch"
         assert p.read_bytes().startswith(b"%PDF-")
 
@@ -874,12 +878,16 @@ class TestWave2Phase2CGuards:
         report = inspect_document(p)
         assert report.editable is False
         assert report.refusal_reason == "archive_security_rejected"
-        result = apply_safe_edit(p, {"operation": "replace_text", "find": "a", "replace": "b"})
+        result = apply_safe_edit(
+            p, {"operation": "replace_text", "find": "a", "replace": "b"}
+        )
         assert result.status == "refused_archive_security_rejected"
 
     def test_archive_guard_rejects_missing_body_part(self, tmp_path):
         # P2-006: a container without word/document.xml is not a real .docx.
-        p = self._write_fake_docx(tmp_path / "broken.docx", {"[Content_Types].xml": "<Types/>"})
+        p = self._write_fake_docx(
+            tmp_path / "broken.docx", {"[Content_Types].xml": "<Types/>"}
+        )
         report = inspect_document(p)
         assert report.refusal_reason == "archive_security_rejected"
 
@@ -905,7 +913,11 @@ class TestWave2Phase2CGuards:
         # Dangerous external function without a '=' trigger is also refused.
         result = apply_safe_edit(
             xlsx_file,
-            {"operation": "set_cell", "cell": "C2", "value": 'HYPERLINK("http://evil")'},
+            {
+                "operation": "set_cell",
+                "cell": "C2",
+                "value": 'HYPERLINK("http://evil")',
+            },
             backup_dir=tmp_path / "backups",
         )
         assert result.status == "refused_formula_injection"

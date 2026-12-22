@@ -75,7 +75,15 @@ class TestArtifactStoreCRUD:
 
         base = tmp_path / "slug_store"
         store = ArtifactStore(str(base))
-        for bad in ("../escape", "..\\escape", "a/b", "CON", "file:stream", "UPPER", "a" * 65):
+        for bad in (
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "CON",
+            "file:stream",
+            "UPPER",
+            "a" * 65,
+        ):
             with pytest.raises(ValueError):
                 store.save_note("x", "content", slug_override=bad)
             assert store.get_note(bad) is None
@@ -360,7 +368,7 @@ class TestApiExportDocx:
     def test_export_docx_success(self, api_store):
         """Exporting valid content creates a .docx file."""
 
-        _store, tmp_path = api_store
+        _store, _tmp_path = api_store
         import app.inference_server as _inf_mod
 
         _inf_mod._artifact_store = None
@@ -521,9 +529,7 @@ class TestAtomicArtifactWritesWave2:
         """save_note writes via temp file + os.replace: no `.tmp` leftovers."""
         store = ArtifactStore(base_dir=tmp_path / "notes")
         store.save_note("Atomic Note", content="body text")
-        leftovers = [
-            p.name for p in (tmp_path / "notes").iterdir() if ".tmp" in p.name
-        ]
+        leftovers = [p.name for p in (tmp_path / "notes").iterdir() if ".tmp" in p.name]
         assert leftovers == []
 
     def test_overwrite_replaces_content_completely(self, tmp_path: Path):

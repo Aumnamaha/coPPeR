@@ -431,7 +431,7 @@ document.addEventListener('copper:file-loaded', function(e) {
         removeEl.type = 'button';
         removeEl.className = 'chip-remove';
         removeEl.title = 'Remove';
-        removeEl.textContent = '\u00D7';
+        removeEl.textContent = '\u00d7';
         removeEl.addEventListener('click', function() {
             chip.classList.add('hidden');
             while (chip.firstChild) chip.removeChild(chip.firstChild);

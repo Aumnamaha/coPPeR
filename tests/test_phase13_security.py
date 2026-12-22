@@ -58,9 +58,7 @@ def test_localhost_api_rejects_foreign_origin_and_host():
     client = _client(app, token=True)
     resp = client.get("/api/models", headers={"Origin": "http://evil.example"})
     assert resp.status_code == 403
-    resp = client.get(
-        "/api/models", headers={"Origin": "http://127.0.0.1:8088"}
-    )
+    resp = client.get("/api/models", headers={"Origin": "http://127.0.0.1:8088"})
     assert resp.status_code == 200
 
     # Missing token with valid loopback host, JSON content-type enforced.
@@ -110,9 +108,7 @@ def test_simple_cors_post_cannot_apply_workspace_edit(monkeypatch):
     assert resp.status_code == 415
 
     # JSON with token but HTTP paste disabled -> 403.
-    resp = _client(app, token=True).post(
-        "/api/workspace/apply", json={"text": "pwned"}
-    )
+    resp = _client(app, token=True).post("/api/workspace/apply", json={"text": "pwned"})
     assert resp.status_code == 403
     assert called["apply"] is False
 
@@ -153,7 +149,9 @@ def test_protocol_apply_rejects_path_outside_workspace(tmp_path):
                 },
             },
         )
-        assert resp.status_code == 400, f"expected 400 for {bad!r}, got {resp.status_code}"
+        assert (
+            resp.status_code == 400
+        ), f"expected 400 for {bad!r}, got {resp.status_code}"
         assert resp.json().get("detail")
 
     assert outside.read_text(encoding="utf-8") == before

@@ -59,11 +59,7 @@ def validate_endpoint_url(
     except ValueError as exc:
         raise ValueError("endpoint_url has an invalid port") from exc
     normalized = candidate.rstrip("/")
-    if (
-        parsed.scheme == "http"
-        and host == "127.0.0.1"
-        and port == _LOCAL_DEFAULT_PORT
-    ):
+    if parsed.scheme == "http" and host == "127.0.0.1" and port == _LOCAL_DEFAULT_PORT:
         return normalized
     if not allow_remote_egress:
         raise ValueError(
@@ -120,6 +116,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _ps_single_quote(value: str) -> str:
     """Escape a PowerShell single-quoted literal by doubling single quotes."""
     return "'" + value.replace("'", "''") + "'"
+
 
 # ---------------------------------------------------------------------------
 # Constants & Defaults

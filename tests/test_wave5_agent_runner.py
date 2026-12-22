@@ -67,32 +67,24 @@ class TestConcurrentSubmission:
 
 class TestIllegalTransitions:
     def test_run_pending_then_run_again_fails(self, runner):
-        job = runner.submit_job(
-            title="T", content="C", instruction="I"
-        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
         runner.run_job(job.job_id)
         # Already awaiting_approval, running again should fail
         with pytest.raises(ValueError):
             runner.run_job(job.job_id)
 
     def test_approve_pending_fails(self, runner):
-        job = runner.submit_job(
-            title="T", content="C", instruction="I"
-        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
         with pytest.raises(ValueError):
             runner.approve_job(job.job_id)
 
     def test_reject_pending_fails(self, runner):
-        job = runner.submit_job(
-            title="T", content="C", instruction="I"
-        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
         with pytest.raises(ValueError):
             runner.reject_job(job.job_id)
 
     def test_cancel_idempotent(self, runner):
-        job = runner.submit_job(
-            title="T", content="C", instruction="I"
-        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
         runner.run_job(job.job_id)
         result1 = runner.cancel_job(job.job_id)
         result2 = runner.cancel_job(job.job_id)
@@ -157,9 +149,7 @@ class TestNeutralizeFormulaPrefix:
 
 class TestJobProgress:
     def test_get_job_progress_returns_agents_graph(self, runner):
-        job = runner.submit_job(
-            title="T", content="C", instruction="I"
-        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
         runner.run_job(job.job_id)
         progress = runner.get_job_progress(job.job_id)
         assert "agents" in progress

@@ -373,6 +373,7 @@ class CopperOverlay:
             raw_body = b"".join(chunks)
             resp.close()
             import json as _json
+
             data = _json.loads(raw_body.decode("utf-8"))
             self._result_text.config(state="normal")
             self._result_text.delete(1.0, tk.END)
@@ -554,7 +555,11 @@ def main() -> None:
         _unregister_hotkey()
         # Drain any pending update threads before destroying
         try:
-            overlay.root.after_cancel(overlay._after_id) if hasattr(overlay, "_after_id") else None
+            (
+                overlay.root.after_cancel(overlay._after_id)
+                if hasattr(overlay, "_after_id")
+                else None
+            )
         except Exception:
             logger.debug("operation failed", exc_info=True)
         overlay.root.destroy()

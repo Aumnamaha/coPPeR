@@ -67,9 +67,7 @@ def _validate_path_text(raw: str | Path) -> str:
         if ch != ":":
             continue
         is_drive = (
-            idx == 1
-            and text[0].isalpha()
-            and (len(text) == 2 or text[2] in "\\/")
+            idx == 1 and text[0].isalpha() and (len(text) == 2 or text[2] in "\\/")
         )
         if not is_drive:
             raise UnsafePathError("NTFS alternate data streams are not allowed")
@@ -209,9 +207,7 @@ def get_data_dir() -> Path:
     return (Path(__file__).resolve().parent.parent / "workspace_notes").resolve()
 
 
-def _validate_data_subpath(
-    raw: str | Path, subdir: str, *, label: str
-) -> Path:
+def _validate_data_subpath(raw: str | Path, subdir: str, *, label: str) -> Path:
     root = _canonicalise_checked(get_data_dir() / subdir, label=f"{subdir} root")
     resolved = _canonicalise_checked(raw, label=label)
     if resolved != root and not _is_relative_to(resolved, root):
@@ -430,7 +426,9 @@ def magic_byte_mismatch(ext: str, head: bytes) -> str | None:
         return None
     if ext in TEXT_EXTENSIONS:
         if b"\x00" in head:
-            return f"{ext} text file contains NUL bytes (binary content disguised as text)"
+            return (
+                f"{ext} text file contains NUL bytes (binary content disguised as text)"
+            )
         for sig in _BINARY_SIGNATURES:
             if head.startswith(sig):
                 return f"{ext} text file starts with binary signature {sig!r}"
@@ -493,9 +491,13 @@ def _check_office_archive(p: Path, kind: str) -> None:
                     f"entry {info.filename!r}"
                 )
         if required not in names:
-            raise ValueError(f"{kind} archive rejected: missing required part {required}")
+            raise ValueError(
+                f"{kind} archive rejected: missing required part {required}"
+            )
         if body_part not in names:
-            raise ValueError(f"{kind} archive rejected: missing required part {body_part}")
+            raise ValueError(
+                f"{kind} archive rejected: missing required part {body_part}"
+            )
         # XXE: scan the head of every XML/rels part for entity declarations.
         for info in infos:
             lower = info.filename.lower()
@@ -928,8 +930,13 @@ def _apply_xlsx_edit(
             "without allow_formula_overwrite=True (Rule 3)"
         )
     # P2-007: refuse writes that would introduce a formula/injection payload.
-    if not allow_formula_overwrite and isinstance(value, str) and (
-        value.startswith(FORMULA_TRIGGER_PREFIXES) or _dangerous_formula_function(value)
+    if (
+        not allow_formula_overwrite
+        and isinstance(value, str)
+        and (
+            value.startswith(FORMULA_TRIGGER_PREFIXES)
+            or _dangerous_formula_function(value)
+        )
     ):
         raise FormulaInjectionError(
             f"value for cell {cell_ref} starts with a formula trigger or "
