@@ -420,16 +420,14 @@ class MultiAgentWorkRunner:
                     job.agent_outputs[agent_name] = result
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                job.status = JobStatus.FAILED
+                if job_id not in self._cancelled and job.status != JobStatus.CANCELLED:
+                    job.status = JobStatus.FAILED
             raise RuntimeError("Job execution failed: " + str(exc))
 
         # Check cancellation before artifact_packager
         if job_id in self._cancelled:
             with self._lock:
-                try:
-                    self._transition(job, JobStatus.CANCELLED)
-                except ValueError:
-                    job.status = JobStatus.CANCELLED
+                job.status = JobStatus.CANCELLED
             return job
 
         # Run artifact_packager last (it depends on other agents)
@@ -459,15 +457,15 @@ class MultiAgentWorkRunner:
             finally:
                 packager_state.finished_at = datetime.now(UTC).isoformat()
 
-        # Transition to awaiting approval (or failed if all agents failed)
+        # Transition to awaiting approval (or failed if all agents failed),
+        # but never overwrite a cancelled job.
         with self._lock:
-            if any(
+            if job_id in self._cancelled or job.status == JobStatus.CANCELLED:
+                job.status = JobStatus.CANCELLED
+            elif all(
                 s.status == AgentStatus.FAILED
                 for s in job.agent_states.values()
-            ) and all(
-                s.status == AgentStatus.FAILED
-                for s in job.agent_states.values()
-            ):
+            ) and job.agent_states:
                 try:
                     self._transition(job, JobStatus.FAILED)
                 except ValueError:
@@ -476,7 +474,8 @@ class MultiAgentWorkRunner:
                 try:
                     self._transition(job, JobStatus.AWAITING_APPROVAL)
                 except ValueError:
-                    job.status = JobStatus.AWAITING_APPROVAL
+                    if job.status != JobStatus.CANCELLED:
+                        job.status = JobStatus.AWAITING_APPROVAL
             self._evict_terminal_jobs()
         return job
 

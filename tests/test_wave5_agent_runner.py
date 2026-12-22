@@ -203,3 +203,32 @@ class TestAuthEnforcement:
 
         token = get_session_token()
         assert hmac.compare_digest(token, token)
+
+
+class TestPostCancelWorkerCompletion:
+    def test_cancelled_status_not_overwritten(self):
+        import threading
+        import time
+
+        runner = MultiAgentWorkRunner(
+            agent_map={
+                "extractor": lambda c, i: (time.sleep(0.3), {"facts": 1})[1],
+            }
+        )
+        job = runner.submit_job(title="T", content="C", instruction="I")
+        exc_box: dict[str, BaseException] = {}
+
+        def worker():
+            try:
+                runner.run_job(job.job_id)
+            except BaseException as exc:  # noqa: BLE001
+                exc_box["exc"] = exc
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        time.sleep(0.1)
+        runner.cancel_job(job.job_id)
+        t.join(timeout=5)
+        assert not t.is_alive(), "worker thread did not finish"
+        assert "exc" not in exc_box, exc_box.get("exc")
+        assert runner.get_job(job.job_id).status == JobStatus.CANCELLED
