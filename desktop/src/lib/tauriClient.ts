@@ -66,7 +66,7 @@ export async function pickModelFile(): Promise<PickModelFileResult> {
       filters: [
         {
           name: "coPPeR Model Weights",
-          extensions: ["gguf", "pt", "pth", "safetensors"],
+          extensions: ["gguf", "safetensors"],
         },
       ],
     });
@@ -232,6 +232,7 @@ function mockInvoke<T>(cmd: string, _args: Record<string, unknown>): Promise<T> 
     case "set_active_model":
       return answer({ vram_report: null } satisfies SetActiveModelOutcome);
     case "install_copper_base":
+    case "auto_setup_copper_base":
     case "start_local_backend":
     case "install_local_inference_runtime":
     case "configure_backend_executable":

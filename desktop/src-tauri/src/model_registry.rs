@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,22 @@ use crate::AppState;
 pub const COPPER_BASE_MODEL_ID: &str = "copper-1b-base";
 pub const OFFICIAL_WEIGHTS_URL: &str =
     "https://github.com/Aumnamaha/coPPeR/releases/latest/download/copper-1b-q8_0.gguf";
+/// Pinned official base-model SHA-256 allowlist (lowercase hex). The list is
+/// intentionally empty until official release digests are frozen in-repo:
+/// official download and official import fail closed while it is empty.
+pub const OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST: &[&str] = &[];
+/// Hosts allowed for base-model downloads. HTTPS only, re-validated on every
+/// redirect hop.
+pub const ALLOWED_MODEL_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "huggingface.co",
+];
+pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_MODEL_REDIRECTS: usize = 5;
+const MODEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const GGUF_EXPECTED_VERSION: u32 = 3;
 pub const KEYRING_SERVICE: &str = "coPPeR-Desktop";
@@ -30,7 +46,8 @@ pub const KEYRING_SERVICE: &str = "coPPeR-Desktop";
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
     CopperBase,
-    /// PyTorch/Safetensors compulsory coPPeR checkpoint (`.pt`, `.pth`, `.safetensors`).
+    /// Safetensors coPPeR checkpoint (`.safetensors`). `.pt`/`.pth` are no
+    /// longer accepted because the desktop runtime serves `.gguf` only.
     CopperPytorch,
     LocalGguf,
     LmStudio,
@@ -88,6 +105,8 @@ pub struct NewModelRecord {
     pub size_bytes: Option<i64>,
     pub sha256: Option<String>,
     pub is_compulsory_base: bool,
+    pub verified: bool,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -142,9 +161,9 @@ pub fn validate_gguf_file(path: &Path) -> Result<GgufInfo, String> {
     validate_gguf_header(&head)
 }
 
-/// Validates a PyTorch/Safetensors checkpoint: the file must be non-empty;
-/// `.safetensors` files must additionally carry a parsable JSON metadata
-/// header (first 8 bytes = little-endian header length).
+/// Validates a checkpoint file: the file must be non-empty; `.safetensors`
+/// files must additionally carry a bounded, valid UTF-8 JSON metadata header
+/// with tensor offsets inside the file bounds.
 pub fn validate_checkpoint_file(path: &Path) -> Result<u64, String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let len = meta.len();
@@ -161,40 +180,106 @@ pub fn validate_checkpoint_file(path: &Path) -> Result<u64, String> {
 }
 
 fn validate_safetensors_header(path: &Path, len: u64) -> Result<(), String> {
+    if len < 8 {
+        return Err(format!(
+            "{} has a truncated safetensors header",
+            path.display()
+        ));
+    }
     let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut head = [0u8; 8];
     file.read_exact(&mut head)
         .map_err(|_| format!("{} has a truncated safetensors header", path.display()))?;
-    let header_len = u64::from_le_bytes(head) as usize;
-    if header_len == 0 || 8 + header_len as u64 > len {
+    let header_len = u64::from_le_bytes(head);
+    if header_len == 0 {
         return Err(format!(
             "{} has an invalid safetensors header length",
             path.display()
         ));
     }
-    let mut buf = vec![0u8; header_len];
-    file.read_exact(&mut buf)
-        .map_err(|_| format!("{} has a truncated safetensors header", path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&buf)
-        .map_err(|_| format!("{} has a non-JSON safetensors header", path.display()))?;
-    if value.as_object().is_none() {
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
         return Err(format!(
-            "{} has a non-object safetensors header",
+            "{} has a safetensors header larger than {MAX_SAFETENSORS_HEADER_BYTES} bytes",
             path.display()
         ));
+    }
+    let header_end = 8u64.checked_add(header_len).ok_or_else(|| {
+        format!(
+            "{} has an invalid safetensors header length",
+            path.display()
+        )
+    })?;
+    if header_end > len {
+        return Err(format!(
+            "{} has an invalid safetensors header length",
+            path.display()
+        ));
+    }
+    let header_len_usize = usize::try_from(header_len).map_err(|_| {
+        format!(
+            "{} has an invalid safetensors header length",
+            path.display()
+        )
+    })?;
+    let mut buf = vec![0u8; header_len_usize];
+    file.read_exact(&mut buf)
+        .map_err(|_| format!("{} has a truncated safetensors header", path.display()))?;
+    let header_text = std::str::from_utf8(&buf)
+        .map_err(|_| format!("{} has a non-UTF-8 safetensors header", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(header_text)
+        .map_err(|_| format!("{} has a non-JSON safetensors header", path.display()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{} has a non-object safetensors header", path.display()))?;
+    let data_len = len - header_end;
+    for (name, tensor) in object {
+        if name == "__metadata__" {
+            continue;
+        }
+        let entry = tensor
+            .as_object()
+            .ok_or_else(|| format!("{} has an invalid tensor entry '{name}'", path.display()))?;
+        let offsets = entry
+            .get("data_offsets")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| format!("{} tensor '{name}' is missing data_offsets", path.display()))?;
+        if offsets.len() != 2 {
+            return Err(format!(
+                "{} tensor '{name}' has invalid data_offsets",
+                path.display()
+            ));
+        }
+        let start = offsets[0].as_u64().ok_or_else(|| {
+            format!(
+                "{} tensor '{name}' has non-numeric data_offsets",
+                path.display()
+            )
+        })?;
+        let end = offsets[1].as_u64().ok_or_else(|| {
+            format!(
+                "{} tensor '{name}' has non-numeric data_offsets",
+                path.display()
+            )
+        })?;
+        if start > end || end > data_len {
+            return Err(format!(
+                "{} tensor '{name}' has out-of-bounds data_offsets",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
 
-/// Validates a model file by extension: GGUF v3 header for `.gguf`,
-/// checkpoint validation for `.pt` / `.pth` / `.safetensors`.
+/// Validates a model file by extension: GGUF v3 header for `.gguf`, JSON
+/// header validation for `.safetensors`. `.pt` / `.pth` are rejected.
 pub fn validate_model_file(path: &Path) -> Result<(), String> {
     match file_ext_lower(path).as_str() {
         "gguf" => {
             validate_gguf_file(path)?;
             Ok(())
         }
-        "pt" | "pth" | "safetensors" => {
+        "safetensors" => {
             validate_checkpoint_file(path)?;
             Ok(())
         }
@@ -202,10 +287,10 @@ pub fn validate_model_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// `true` when the file is a PyTorch/Safetensors checkpoint (runtime tag
+/// `true` when the file is a Safetensors checkpoint (runtime tag
 /// `copper_pytorch`) rather than a GGUF.
 pub fn is_pytorch_checkpoint(path: &Path) -> bool {
-    matches!(file_ext_lower(path).as_str(), "pt" | "pth" | "safetensors")
+    file_ext_lower(path) == "safetensors"
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -251,8 +336,8 @@ pub fn detect_copper_export(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Model-file extensions accepted for compulsory base model import.
-pub const COPPER_MODEL_EXTS: [&str; 4] = ["gguf", "pt", "pth", "safetensors"];
+/// Model-file extensions accepted for base model import.
+pub const COPPER_MODEL_EXTS: [&str; 2] = ["gguf", "safetensors"];
 
 fn file_ext_lower(path: &Path) -> String {
     path.extension()
@@ -351,13 +436,42 @@ pub fn init_model_tables(conn: &Connection) -> SqlResult<()> {
             sha256 TEXT,
             is_compulsory_base INTEGER NOT NULL DEFAULT 0,
             is_active INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0,
+            mtime INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );",
-    )
+    )?;
+    ensure_column(
+        conn,
+        "installed_models",
+        "verified",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "installed_models",
+        "mtime",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> SqlResult<()> {
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.filter_map(Result::ok).collect()
+    };
+    if !columns.iter().any(|existing| existing == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
 }
 
 fn now_iso() -> String {
@@ -372,8 +486,8 @@ pub fn register_model(conn: &Connection, model: &NewModelRecord) -> SqlResult<()
     conn.execute(
         "INSERT INTO installed_models
             (id, name, source, path, endpoint, quantization, size_bytes, sha256,
-             is_compulsory_base, is_active, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)
+             is_compulsory_base, is_active, created_at, verified, mtime)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             source = excluded.source,
@@ -382,7 +496,9 @@ pub fn register_model(conn: &Connection, model: &NewModelRecord) -> SqlResult<()
             quantization = excluded.quantization,
             size_bytes = excluded.size_bytes,
             sha256 = excluded.sha256,
-            is_compulsory_base = excluded.is_compulsory_base",
+            is_compulsory_base = excluded.is_compulsory_base,
+            verified = excluded.verified,
+            mtime = excluded.mtime",
         params![
             model.id,
             model.name,
@@ -394,6 +510,8 @@ pub fn register_model(conn: &Connection, model: &NewModelRecord) -> SqlResult<()
             model.sha256,
             model.is_compulsory_base as i64,
             now_iso(),
+            model.verified as i64,
+            model.mtime,
         ],
     )?;
     Ok(())
@@ -724,61 +842,185 @@ fn emit_progress(app: &tauri::AppHandle, progress: &DownloadProgress) {
     let _ = app.emit("copper://model-install-progress", progress);
 }
 
-/// Installs (imports or downloads) the compulsory coPPeR base model:
-/// validates the GGUF v3 header, copies with progress events, computes
-/// SHA-256, registers it with `is_compulsory_base = 1` and makes it active.
+/// Fails closed unless an official base-model digest is in the frozen list.
+pub fn official_digest_allowed(sha256: &str) -> bool {
+    let actual = sha256.trim().to_ascii_lowercase();
+    if actual.len() != 64 || !actual.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.iter().any(|allowed| {
+        let allowed = allowed.trim();
+        !allowed.is_empty() && allowed.eq_ignore_ascii_case(&actual)
+    })
+}
+
+/// Allows only HTTPS model URLs on an explicit host allowlist, with no
+/// embedded credentials.
+pub fn validate_model_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err(format!("refusing a non-HTTPS model URL: {url}"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("model download URL must not contain credentials".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "model download URL has no host".to_string())?;
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return Err(format!(
+            "model download host '{host}' is not in the allowed host list"
+        ));
+    }
+    Ok(())
+}
+
+/// Sanitizes a destination filename to a single safe basename with no
+/// separators, no `..`, and an accepted model extension.
+pub fn sanitize_model_filename(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("invalid model filename".to_string());
+    }
+    if name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || name.contains('\0')
+        || name.starts_with('.')
+    {
+        return Err(format!("unsafe model filename: {name}"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!("model filename has invalid characters: {name}"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if !COPPER_MODEL_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    {
+        return Err(format!(
+            "model filename must end with .gguf or .safetensors: {name}"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn file_mtime_secs(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Installs (imports or downloads) a base model. The official path validates
+/// the file and requires its SHA-256 to be in the frozen official allowlist.
+/// An explicit `custom_unverified` local import is registered with
+/// `is_compulsory_base = 0` and `verified = false` and clearly labeled.
 pub fn install_or_import_copper_base(
     app: &tauri::AppHandle,
     state: &AppState,
     source_path: Option<&str>,
     url: Option<&str>,
+    custom_unverified: bool,
 ) -> Result<InstalledModel, String> {
     fs::create_dir_all(&state.models_dir).map_err(|e| format!("cannot create models dir: {e}"))?;
 
-    let dest_name = match source_path.and_then(|p| Path::new(p).file_name()) {
-        Some(name) => name.to_string_lossy().to_string(),
-        None => match url {
-            Some(u) => Path::new(u.rsplit('/').next().unwrap_or("copper-1b-q8_0.gguf"))
-                .to_string_lossy()
-                .to_string(),
-            None => "copper-1b-q8_0.gguf".to_string(),
-        },
+    let dest_name = if let Some(source) = source_path {
+        let raw = Path::new(source)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        sanitize_model_filename(raw)?
+    } else if let Some(link) = url {
+        let parsed = reqwest::Url::parse(link).map_err(|e| format!("invalid download URL: {e}"))?;
+        let raw = parsed
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .unwrap_or("");
+        sanitize_model_filename(raw)?
+    } else {
+        "copper-1b-q8_0.gguf".to_string()
     };
     let dest = state.models_dir.join(&dest_name);
 
+    if url.is_some() && custom_unverified {
+        return Err("custom_unverified import only accepts a local file".to_string());
+    }
+
     // Stage 1: obtain the file (download or copy) with progress events.
-    let total_bytes = if let Some(u) = url {
-        download_gguf(app, u, &dest)?
+    let (total_bytes, streamed_sha) = if let Some(link) = url {
+        if OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.is_empty() {
+            return Err(
+                "no official coPPeR base-model SHA-256 digest is frozen in this release; refusing to download unverified weights".to_string(),
+            );
+        }
+        let (received, sha) = download_gguf(app, link, &dest)?;
+        (received, Some(sha))
     } else {
         let src = match source_path {
-            Some(p) => PathBuf::from(p),
+            Some(path) => PathBuf::from(path),
             None => detect_copper_base(state).ok_or_else(|| {
-                "no local coPPeR model file was found; choose a model file or a download URL"
+                "no local coPPeR model file was found; choose a .gguf file or download verified official weights"
                     .to_string()
             })?,
         };
         if !src.is_file() {
             return Err(format!("source not found: {}", src.display()));
         }
-        emit_progress(
-            app,
-            &progress_event(
-                &dest.display().to_string(),
-                "copying",
-                0,
-                None,
-                "Copying local model file…",
-            ),
-        );
-        copy_file_with_progress(app, &src, &dest)?
+        if src == dest {
+            let len = fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
+            (len, None)
+        } else {
+            emit_progress(
+                app,
+                &progress_event(
+                    &dest.display().to_string(),
+                    "copying",
+                    0,
+                    None,
+                    "Copying local model file…",
+                ),
+            );
+            (copy_file_with_progress(app, &src, &dest)?, None)
+        }
     };
 
-    finalize_installed_base(app, state, &dest, &dest_name, total_bytes, None)
+    match finalize_installed_base(
+        app,
+        state,
+        &dest,
+        &dest_name,
+        total_bytes,
+        None,
+        custom_unverified,
+        streamed_sha,
+    ) {
+        Ok(model) => Ok(model),
+        Err(err) => {
+            if url.is_some()
+                || source_path
+                    .map(|path| Path::new(path) != dest.as_path())
+                    .unwrap_or(false)
+            {
+                let _ = fs::remove_file(&dest);
+            }
+            Err(err)
+        }
+    }
 }
 
-/// Stages 2–4 of base-model install: validate, hash, register as the
-/// compulsory base model and activate. `display_name` overrides the default
-/// `coPPeR-1B (...)` label (used for the local GGUF fallback).
+/// Stages 2–4 of base-model install: validate, hash, enforce the official
+/// allowlist (unless `custom_unverified`), then register and activate.
+/// `display_name` overrides the default `coPPeR-1B (...)` label.
+#[allow(clippy::too_many_arguments)]
 fn finalize_installed_base(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -786,8 +1028,10 @@ fn finalize_installed_base(
     dest_name: &str,
     total_bytes: u64,
     display_name: Option<String>,
+    custom_unverified: bool,
+    precomputed_sha: Option<String>,
 ) -> Result<InstalledModel, String> {
-    // Stage 2: validate the model file (GGUF v3 header or checkpoint).
+    // Stage 2: validate the model file (GGUF v3 header or safetensors).
     emit_progress(
         app,
         &progress_event(
@@ -800,7 +1044,7 @@ fn finalize_installed_base(
     );
     validate_model_file(dest)?;
 
-    // Stage 3: SHA-256.
+    // Stage 3: SHA-256 (reuse the hash streamed during download).
     emit_progress(
         app,
         &progress_event(
@@ -811,9 +1055,26 @@ fn finalize_installed_base(
             "Computing SHA-256…",
         ),
     );
-    let sha = sha256_file(dest).map_err(|e| format!("SHA-256 failed: {e}"))?;
+    let sha = match precomputed_sha {
+        Some(sha) => sha,
+        None => sha256_file(dest).map_err(|e| format!("SHA-256 failed: {e}"))?,
+    };
 
-    // Stage 4: register + activate.
+    // Stage 4: official allowlist gate. Fails closed while the list is empty.
+    let official = if custom_unverified {
+        false
+    } else if official_digest_allowed(&sha) {
+        true
+    } else if OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.is_empty() {
+        return Err(format!(
+            "no official coPPeR base-model SHA-256 digest is frozen in this release; refusing to register unverified file {dest_name}. Import it explicitly through the custom_unverified path instead."
+        ));
+    } else {
+        return Err(format!(
+            "SHA-256 of {dest_name} is not in the official coPPeR base-model allowlist"
+        ));
+    };
+
     emit_progress(
         app,
         &progress_event(
@@ -821,29 +1082,39 @@ fn finalize_installed_base(
             "installing",
             total_bytes,
             Some(total_bytes),
-            "Registering compulsory base model…",
+            if official {
+                "Registering compulsory base model…"
+            } else {
+                "Registering custom unverified model…"
+            },
         ),
     );
-    // PyTorch/Safetensors checkpoints are tagged with the `copper_pytorch`
-    // runtime; GGUF weights keep the classic `copper_base` source.
-    let pytorch = is_pytorch_checkpoint(dest);
-    let source = if pytorch {
-        ModelSource::CopperPytorch
+    let source = if file_ext_lower(dest) == "gguf" {
+        if official {
+            ModelSource::CopperBase
+        } else {
+            ModelSource::LocalGguf
+        }
     } else {
-        ModelSource::CopperBase
+        ModelSource::CopperPytorch
     };
     let quantization = quantization_from_file_name(dest_name);
-    let name = match display_name {
-        Some(label) => label,
-        None if pytorch => format!(
-            "coPPeR ({})",
-            quantization.clone().unwrap_or_else(|| "PyTorch".into())
-        ),
-        None => format!(
-            "coPPeR-1B ({})",
-            quantization.clone().unwrap_or_else(|| "GGUF".into())
-        ),
+    let name = if official {
+        match display_name {
+            Some(label) => label,
+            None if is_pytorch_checkpoint(dest) => format!(
+                "coPPeR ({})",
+                quantization.clone().unwrap_or_else(|| "PyTorch".into())
+            ),
+            None => format!(
+                "coPPeR-1B ({})",
+                quantization.clone().unwrap_or_else(|| "GGUF".into())
+            ),
+        }
+    } else {
+        format!("custom_unverified ({dest_name})")
     };
+    let mtime = file_mtime_secs(dest);
     let record = NewModelRecord {
         id: COPPER_BASE_MODEL_ID.to_string(),
         name,
@@ -853,7 +1124,9 @@ fn finalize_installed_base(
         quantization,
         size_bytes: Some(total_bytes as i64),
         sha256: Some(sha.clone()),
-        is_compulsory_base: true,
+        is_compulsory_base: official,
+        verified: official,
+        mtime,
     };
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     register_model(&conn, &record).map_err(|e| e.to_string())?;
@@ -867,7 +1140,11 @@ fn finalize_installed_base(
             "done",
             total_bytes,
             Some(total_bytes),
-            "coPPeR base model installed & verified.",
+            if official {
+                "coPPeR base model installed & verified."
+            } else {
+                "Custom unverified model registered. It is not the official coPPeR base model."
+            },
         ),
     );
 
@@ -880,107 +1157,27 @@ fn finalize_installed_base(
         quantization: record.quantization,
         size_bytes: record.size_bytes,
         sha256_prefix: Some(sha256_prefix(&sha)),
-        is_compulsory_base: true,
+        is_compulsory_base: official,
         is_active: true,
         discovered: false,
         reachable: true,
     })
 }
 
-/// Finds a usable local chat GGUF (for example an LM Studio download) to use
-/// as the base model when no coPPeR weights exist anywhere.
-pub fn detect_fallback_gguf() -> Option<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE")?;
-    let mut files = Vec::new();
-    collect_gguf_files(
-        &PathBuf::from(&profile).join(".lmstudio").join("models"),
-        &mut files,
-        5,
-    );
-    collect_gguf_files(&PathBuf::from(&profile).join("Downloads"), &mut files, 3);
-    files.retain(|path| {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let big_enough = fs::metadata(path)
-            .map(|m| m.len() >= 64 * 1024 * 1024)
-            .unwrap_or(false);
-        big_enough
-            && !name.contains("embed")
-            && !name.contains("vision")
-            && !name.starts_with("copper")
-    });
-    files.sort_by_key(|path| {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if name.contains("instruct") || name.contains("chat") {
-            0
-        } else {
-            1
-        }
-    });
-    files.into_iter().next()
-}
-
-/// Copies a local fallback GGUF into the models folder under a `copper-` name
-/// and installs it as the compulsory base model.
-fn install_fallback_gguf(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    src: &Path,
-) -> Result<InstalledModel, String> {
-    let original = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "model.gguf".to_string());
-    let dest_name = format!("copper-fallback-{original}");
-    let dest = state.models_dir.join(&dest_name);
-    emit_progress(
-        app,
-        &progress_event(
-            &dest.display().to_string(),
-            "copying",
-            0,
-            None,
-            "Copying local fallback model…",
-        ),
-    );
-    let total_bytes = copy_file_with_progress(app, src, &dest)?;
-    finalize_installed_base(
-        app,
-        state,
-        &dest,
-        &dest_name,
-        total_bytes,
-        Some(format!("Local fallback model ({original})")),
-    )
-}
-
-/// Automatic base-model setup run at app start:
-/// 1. import a local `copper*` model file when one exists;
-/// 2. otherwise download the official weights from GitHub;
-/// 3. if the download has no file (404), use a local GGUF already on this PC.
+/// Confirmed setup entry point: imports the local coPPeR model found at the
+/// standard locations only when its SHA-256 is in the frozen official
+/// allowlist. It never downloads weights and never enrolls third-party local
+/// GGUFs as the official base model.
 pub fn auto_install_copper_base(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<InstalledModel, String> {
-    if let Some(found) = detect_copper_base(state) {
-        return install_or_import_copper_base(app, state, Some(&found.display().to_string()), None);
-    }
-    let official_error =
-        match install_or_import_copper_base(app, state, None, Some(OFFICIAL_WEIGHTS_URL)) {
-            Ok(model) => return Ok(model),
-            Err(err) => err,
-        };
-    if let Some(fallback) = detect_fallback_gguf() {
-        return install_fallback_gguf(app, state, &fallback);
-    }
-    Err(format!(
-        "{official_error}. No local GGUF model was found to use as a fallback either."
-    ))
+    let found = detect_copper_base(state).ok_or_else(|| {
+        "no local coPPeR base model file was found; choose a .gguf file or download verified official weights"
+            .to_string()
+    })?;
+    let found_str = found.display().to_string();
+    install_or_import_copper_base(app, state, Some(&found_str), None, false)
 }
 
 fn progress_event(
@@ -1036,8 +1233,26 @@ fn copy_file_with_progress(app: &tauri::AppHandle, src: &Path, dest: &Path) -> R
     Ok(copied)
 }
 
-/// File writer that forwards bytes to disk while emitting `copper://`
-/// model-install-progress events every 8 MiB (blocking download path).
+fn build_model_http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent("coPPeR-Desktop")
+        .connect_timeout(MODEL_CONNECT_TIMEOUT)
+        .timeout(MODEL_READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_MODEL_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            match validate_model_url(attempt.url(), ALLOWED_MODEL_HOSTS) {
+                Ok(()) => attempt.follow(),
+                Err(_) => attempt.error("redirect target is not an allowed HTTPS host"),
+            }
+        }))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))
+}
+
+/// File writer that enforces the byte cap, hashes streamed bytes, and emits
+/// `copper://` model-install-progress events every 8 MiB.
 struct ProgressFileWriter {
     file: File,
     app: tauri::AppHandle,
@@ -1045,11 +1260,24 @@ struct ProgressFileWriter {
     total: Option<u64>,
     received: u64,
     last_emit: u64,
+    limit: u64,
+    hasher: Sha256,
 }
 
 impl Write for ProgressFileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .received
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("download size overflow"))?;
+        if next > self.limit {
+            return Err(std::io::Error::other(format!(
+                "download exceeds the cap of {} bytes",
+                self.limit
+            )));
+        }
         let written = self.file.write(buf)?;
+        self.hasher.update(&buf[..written]);
         self.received += written as u64;
         if self.received.saturating_sub(self.last_emit) >= 8 * 1024 * 1024 {
             self.last_emit = self.received;
@@ -1070,9 +1298,18 @@ impl Write for ProgressFileWriter {
     }
 }
 
-fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, String> {
-    // Blocking download (no timeout: large GGUF files may take a while).
-    let mut resp = reqwest::blocking::get(url).map_err(|e| format!("download failed: {e}"))?;
+/// Downloads a GGUF from an allowlisted HTTPS host with connect/read
+/// timeouts, redirect re-validation, and a hard byte cap. Returns the number
+/// of bytes and the lowercase hex SHA-256 computed while streaming. Partial
+/// files are deleted on any error.
+fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<(u64, String), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid download URL: {e}"))?;
+    validate_model_url(&parsed, ALLOWED_MODEL_HOSTS)?;
+    let client = build_model_http_client()?;
+    let mut resp = client
+        .get(parsed)
+        .send()
+        .map_err(|e| format!("download failed: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let hint = if status.as_u16() == 404 {
@@ -1083,6 +1320,13 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
         return Err(format!("download failed with status {status}{hint}"));
     }
     let total = resp.content_length();
+    if let Some(len) = total {
+        if len > MAX_MODEL_DOWNLOAD_BYTES {
+            return Err(format!(
+                "download is {len} bytes, above the cap of {MAX_MODEL_DOWNLOAD_BYTES} bytes"
+            ));
+        }
+    }
     let file = File::create(dest).map_err(|e| e.to_string())?;
     let mut writer = ProgressFileWriter {
         file,
@@ -1091,6 +1335,8 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
         total,
         received: 0,
         last_emit: 0,
+        limit: MAX_MODEL_DOWNLOAD_BYTES,
+        hasher: Sha256::new(),
     };
     let received = match resp.copy_to(&mut writer) {
         Ok(n) => n,
@@ -1100,7 +1346,15 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
             return Err(format!("download stream error: {e}"));
         }
     };
-    Ok(received)
+    let ProgressFileWriter { file, hasher, .. } = writer;
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(format!("download sync error: {e}"));
+    }
+    drop(file);
+    let digest = hasher.finalize();
+    Ok((received, hex_encode(digest.as_slice())))
 }
 
 /* ------------------------------------------------------------------ */
@@ -1108,8 +1362,16 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
 /* ------------------------------------------------------------------ */
 
 /// Raw SQLite row shape for `installed_models` lookups:
-/// (path, quantization, size_bytes, sha256, is_compulsory_base).
-type InstalledModelRow = (String, Option<String>, Option<i64>, Option<String>, i64);
+/// (path, quantization, size_bytes, sha256, is_compulsory_base, verified, mtime).
+type InstalledModelRow = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
 
 #[tauri::command]
 pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStatus, String> {
@@ -1117,7 +1379,7 @@ pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStat
     let auto = detect_copper_base(&state).map(|p| p.display().to_string());
     let row: Option<InstalledModelRow> = conn
         .query_row(
-            "SELECT path, quantization, size_bytes, sha256, is_compulsory_base
+            "SELECT path, quantization, size_bytes, sha256, is_compulsory_base, verified, mtime
              FROM installed_models WHERE id = ?1",
             params![COPPER_BASE_MODEL_ID],
             |row| {
@@ -1127,25 +1389,85 @@ pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStat
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .ok();
     match row {
-        Some((path, quant, size, sha, compulsory)) => {
-            let verified = sha
-                .as_deref()
-                .map(|_s| Path::new(&path).is_file())
-                .unwrap_or(false);
+        Some((path, quant, size, sha, compulsory, db_verified, db_mtime)) => {
+            let file = Path::new(&path);
+            let meta = match fs::metadata(file) {
+                Ok(meta) if meta.is_file() => meta,
+                _ => {
+                    return Ok(BaseModelStatus {
+                        installed: false,
+                        verified: false,
+                        path: Some(path),
+                        auto_detected: auto,
+                        quantization: quant,
+                        size_bytes: size,
+                        sha256_prefix: sha.as_deref().map(sha256_prefix),
+                        message: "coPPeR base model file is missing on disk. Import or re-download the model."
+                            .to_string(),
+                    });
+                }
+            };
+            let actual_len = meta.len();
+            let actual_mtime = file_mtime_secs(file);
+            let size_changed = size != Some(actual_len as i64);
+            let mtime_changed = db_mtime != actual_mtime;
+            let stored_verified =
+                db_verified == 1 && official_digest_allowed(sha.as_deref().unwrap_or(""));
+            let needs_hash = size_changed || mtime_changed || !stored_verified || sha.is_none();
+            let mut effective_sha = sha.clone();
+            let mut verified = stored_verified;
+            let mut dirty = size_changed || mtime_changed;
+            if needs_hash {
+                let computed = sha256_file(file)
+                    .map_err(|e| format!("SHA-256 re-verification failed: {e}"))?;
+                if sha.as_deref() != Some(computed.as_str()) {
+                    effective_sha = Some(computed.clone());
+                    dirty = true;
+                }
+                let hash_ok = compulsory == 1 && official_digest_allowed(&computed);
+                if verified != hash_ok {
+                    verified = hash_ok;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = conn.execute(
+                    "UPDATE installed_models SET size_bytes = ?1, sha256 = ?2, verified = ?3, mtime = ?4 WHERE id = ?5",
+                    params![
+                        actual_len as i64,
+                        effective_sha,
+                        verified as i64,
+                        actual_mtime,
+                        COPPER_BASE_MODEL_ID
+                    ],
+                );
+            }
+            let installed = if compulsory == 1 { verified } else { true };
+            let message = if installed && verified {
+                "Compulsory coPPeR base model installed and verified.".to_string()
+            } else if compulsory == 1 {
+                "Installed compulsory base model failed re-verification against the official SHA-256 allowlist. Re-import verified weights or import a local file as custom_unverified."
+                    .to_string()
+            } else {
+                "custom_unverified local model active. It is not the official coPPeR base model."
+                    .to_string()
+            };
             Ok(BaseModelStatus {
-                installed: compulsory == 1 && Path::new(&path).is_file(),
-                verified: verified && compulsory == 1,
+                installed,
+                verified,
                 path: Some(path),
                 auto_detected: auto,
                 quantization: quant,
-                size_bytes: size,
-                sha256_prefix: sha.as_deref().map(sha256_prefix),
-                message: "Compulsory coPPeR base model installed and verified.".to_string(),
+                size_bytes: Some(actual_len as i64),
+                sha256_prefix: effective_sha.as_deref().map(sha256_prefix),
+                message,
             })
         }
         None => Ok(BaseModelStatus {
@@ -1156,7 +1478,7 @@ pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStat
             quantization: None,
             size_bytes: None,
             sha256_prefix: None,
-            message: "coPPeR base model not installed yet. Choose a local coPPeR model file (.gguf, .pt, or .safetensors) or download the official coPPeR release weights to get started."
+            message: "coPPeR base model not installed yet. Choose a local .gguf file or download verified official coPPeR release weights to get started."
                 .to_string(),
         }),
     }
@@ -1176,10 +1498,17 @@ pub fn install_copper_base(
     state: State<'_, AppState>,
     source_path: Option<String>,
     url: Option<String>,
+    custom_unverified: Option<bool>,
 ) -> Result<InstalledModel, String> {
     // Run synchronously; progress is streamed via `copper://model-install-progress`.
     let state_ref = state.inner();
-    install_or_import_copper_base(&app, state_ref, source_path.as_deref(), url.as_deref())
+    install_or_import_copper_base(
+        &app,
+        state_ref,
+        source_path.as_deref(),
+        url.as_deref(),
+        custom_unverified.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -1325,6 +1654,8 @@ mod tests {
             size_bytes: Some(1024),
             sha256: Some("abc123".repeat(16)),
             is_compulsory_base: compulsory,
+            verified: compulsory,
+            mtime: 0,
         }
     }
 
@@ -1501,8 +1832,9 @@ mod tests {
     #[test]
     fn copper_model_file_detection_rules() {
         assert!(is_copper_model_file(Path::new("copper-1b-q8_0.gguf")));
-        assert!(is_copper_model_file(Path::new("Copper-2B.pt")));
         assert!(is_copper_model_file(Path::new("copper.safetensors")));
+        assert!(!is_copper_model_file(Path::new("Copper-2B.pt")));
+        assert!(!is_copper_model_file(Path::new("copper.pth")));
         assert!(!is_copper_model_file(Path::new("qwen-7b.gguf")));
         assert!(!is_copper_model_file(Path::new("copper-model.bin")));
         // q8_0 GGUF ranks first, then GGUF, then safetensors, then other.
@@ -1522,7 +1854,7 @@ mod tests {
 
     #[test]
     fn empty_checkpoint_file_rejected() {
-        let path = temp_file("empty", "copper-empty.pt");
+        let path = temp_file("empty", "copper-empty.safetensors");
         File::create(&path).unwrap();
         let err = validate_checkpoint_file(&path).unwrap_err();
         assert!(err.contains("empty"), "unexpected error: {err}");
@@ -1530,21 +1862,28 @@ mod tests {
     }
 
     #[test]
-    fn nonempty_pt_checkpoint_accepted() {
+    fn pt_and_pth_formats_are_rejected() {
         let path = temp_file("pt", "copper-1b.pt");
         fs::write(&path, b"PK\x03\x04fake-zip-body").unwrap();
-        let len = validate_checkpoint_file(&path).unwrap();
-        assert_eq!(len, 17);
+        let err = validate_model_file(&path).unwrap_err();
+        assert!(err.contains("unsupported"), "unexpected error: {err}");
+        assert!(!is_copper_model_file(&path));
+        let pth = temp_file("pth", "copper-1b.pth");
+        fs::write(&pth, b"fake").unwrap();
+        let err = validate_model_file(&pth).unwrap_err();
+        assert!(err.contains("unsupported"), "unexpected error: {err}");
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&pth);
     }
 
     #[test]
     fn valid_safetensors_header_accepted() {
         let path = temp_file("st-ok", "copper.safetensors");
-        let header = b"{\"__metadata__\":{}}";
+        let header =
+            b"{\"__metadata__\":{},\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(header);
-        bytes.extend_from_slice(b"\x00\x01\x02weights");
+        bytes.extend_from_slice(b"\x00\x01\x02\x03\x04\x05\x06\x07");
         fs::write(&path, bytes).unwrap();
         assert!(validate_checkpoint_file(&path).is_ok());
         let _ = fs::remove_file(&path);
@@ -1572,6 +1911,55 @@ mod tests {
     }
 
     #[test]
+    fn safetensors_rejects_oversized_invalid_utf8_and_oob_offsets() {
+        // Header length above the 100 MB cap (sparse file to keep the test small).
+        let big = temp_file("st-big", "copper-big.safetensors");
+        {
+            let mut file = File::create(&big).unwrap();
+            file.write_all(&(MAX_SAFETENSORS_HEADER_BYTES + 1).to_le_bytes())
+                .unwrap();
+            file.set_len(8 + MAX_SAFETENSORS_HEADER_BYTES + 1).unwrap();
+        }
+        let err = validate_checkpoint_file(&big).unwrap_err();
+        assert!(err.contains("larger than"), "unexpected error: {err}");
+
+        // Zero header length.
+        let zero = temp_file("st-zero", "copper-zero.safetensors");
+        let mut zero_bytes = 0u64.to_le_bytes().to_vec();
+        zero_bytes.extend_from_slice(b"data");
+        fs::write(&zero, zero_bytes).unwrap();
+        let err = validate_checkpoint_file(&zero).unwrap_err();
+        assert!(
+            err.contains("invalid safetensors header length"),
+            "unexpected error: {err}"
+        );
+
+        // Invalid UTF-8 header.
+        let utf8 = temp_file("st-utf8", "copper-utf8.safetensors");
+        let mut utf8_bytes = 4u64.to_le_bytes().to_vec();
+        utf8_bytes.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+        utf8_bytes.extend_from_slice(b"data");
+        fs::write(&utf8, utf8_bytes).unwrap();
+        let err = validate_checkpoint_file(&utf8).unwrap_err();
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+
+        // Tensor offsets outside the data region.
+        let oob = temp_file("st-oob", "copper-oob.safetensors");
+        let header = b"{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,64]}}";
+        let mut oob_bytes = (header.len() as u64).to_le_bytes().to_vec();
+        oob_bytes.extend_from_slice(header);
+        oob_bytes.extend_from_slice(b"1234");
+        fs::write(&oob, oob_bytes).unwrap();
+        let err = validate_checkpoint_file(&oob).unwrap_err();
+        assert!(err.contains("out-of-bounds"), "unexpected error: {err}");
+
+        let _ = fs::remove_file(&big);
+        let _ = fs::remove_file(&zero);
+        let _ = fs::remove_file(&utf8);
+        let _ = fs::remove_file(&oob);
+    }
+
+    #[test]
     fn validate_model_file_dispatches_by_extension() {
         // .gguf goes through the GGUF v3 validator.
         let path = temp_file("dispatch", "copper-dispatch.gguf");
@@ -1589,14 +1977,59 @@ mod tests {
 
     #[test]
     fn pytorch_checkpoint_tagging() {
-        assert!(is_pytorch_checkpoint(Path::new("copper-1b.pt")));
-        assert!(is_pytorch_checkpoint(Path::new("copper-1b.pth")));
         assert!(is_pytorch_checkpoint(Path::new("copper.safetensors")));
+        assert!(!is_pytorch_checkpoint(Path::new("copper-1b.pt")));
+        assert!(!is_pytorch_checkpoint(Path::new("copper-1b.pth")));
         assert!(!is_pytorch_checkpoint(Path::new("copper-1b-q8_0.gguf")));
         // serde tag is snake_case `copper_pytorch`.
         assert_eq!(
             serde_json::to_string(&ModelSource::CopperPytorch).unwrap(),
             "\"copper_pytorch\""
         );
+    }
+
+    #[test]
+    fn official_allowlist_fails_closed_when_empty() {
+        assert!(OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.is_empty());
+        assert!(!official_digest_allowed(""));
+        assert!(!official_digest_allowed("deadbeef"));
+        assert!(!official_digest_allowed(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn model_filename_sanitization_rejects_traversal() {
+        assert_eq!(
+            sanitize_model_filename("copper-1b-q8_0.gguf").unwrap(),
+            "copper-1b-q8_0.gguf"
+        );
+        assert!(sanitize_model_filename("copper.safetensors").is_ok());
+        assert!(sanitize_model_filename("../evil.gguf").is_err());
+        assert!(sanitize_model_filename("sub/dir.gguf").is_err());
+        assert!(sanitize_model_filename("C:\\evil.gguf").is_err());
+        assert!(sanitize_model_filename(".hidden.gguf").is_err());
+        assert!(sanitize_model_filename("evil.exe").is_err());
+        assert!(sanitize_model_filename("evil.pt").is_err());
+        assert!(sanitize_model_filename("").is_err());
+        assert!(sanitize_model_filename("..").is_err());
+    }
+
+    #[test]
+    fn model_url_validation_enforces_https_and_host_allowlist() {
+        let ok = reqwest::Url::parse(
+            "https://github.com/Aumnamaha/coPPeR/releases/download/v1/copper-1b-q8_0.gguf",
+        )
+        .unwrap();
+        assert!(validate_model_url(&ok, ALLOWED_MODEL_HOSTS).is_ok());
+        let hf =
+            reqwest::Url::parse("https://huggingface.co/org/model/resolve/main/x.gguf").unwrap();
+        assert!(validate_model_url(&hf, ALLOWED_MODEL_HOSTS).is_ok());
+        let cdn = reqwest::Url::parse("https://objects.githubusercontent.com/x.gguf").unwrap();
+        assert!(validate_model_url(&cdn, ALLOWED_MODEL_HOSTS).is_ok());
+        let http = reqwest::Url::parse("http://github.com/x.gguf").unwrap();
+        assert!(validate_model_url(&http, ALLOWED_MODEL_HOSTS).is_err());
+        let evil = reqwest::Url::parse("https://evil.example/x.gguf").unwrap();
+        assert!(validate_model_url(&evil, ALLOWED_MODEL_HOSTS).is_err());
+        let creds = reqwest::Url::parse("https://user:pass@github.com/x.gguf").unwrap();
+        assert!(validate_model_url(&creds, ALLOWED_MODEL_HOSTS).is_err());
     }
 }

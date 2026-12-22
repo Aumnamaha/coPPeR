@@ -10,7 +10,11 @@ import CopperLogo from "./CopperLogo";
 
 interface Props {
   status: BaseModelStatus | null;
-  onInstallLocal: (sourcePath: string | null) => void;
+  onConfirmDetected: () => void;
+  onInstallLocal: (
+    sourcePath: string | null,
+    customUnverified?: boolean,
+  ) => void;
   onInstallFromUrl: (url: string) => void;
   busy: boolean;
   error?: string | null;
@@ -21,6 +25,7 @@ const OFFICIAL_WEIGHTS_URL =
 
 export default function BaseModelGateModal({
   status,
+  onConfirmDetected,
   onInstallLocal,
   onInstallFromUrl,
   busy,
@@ -43,7 +48,7 @@ export default function BaseModelGateModal({
   const detectedPath = status?.auto_detected ?? null;
   const pct = progress ? Math.round(progress.percent) : 0;
 
-  const chooseModelFile = async () => {
+  const chooseModelFile = async (customUnverified = false) => {
     const result = await pickModelFile();
     if (result.error) {
       setPickNotice(result.error);
@@ -51,7 +56,7 @@ export default function BaseModelGateModal({
     }
     if (result.path) {
       setPickNotice(null);
-      onInstallLocal(result.path);
+      onInstallLocal(result.path, customUnverified);
       return;
     }
     setPickNotice("No file selected — choose a coPPeR model file to continue.");
@@ -75,8 +80,9 @@ export default function BaseModelGateModal({
           Set Up coPPeR Base Model
         </h1>
         <p className="mb-6 text-sm text-neutral-400">
-          Select a local coPPeR model file (.gguf, .pt, or .safetensors) or
-          download the official coPPeR release weights to unlock the workspace.
+          Confirm a local coPPeR model file (.gguf or .safetensors) or download
+          verified official coPPeR release weights to unlock the workspace.
+          Nothing is downloaded or imported until you choose an action below.
         </p>
 
         {status && !status.installed && (
@@ -89,14 +95,24 @@ export default function BaseModelGateModal({
                 <p className="mb-2 break-all font-mono text-xs text-copper-300">
                   {detectedPath}
                 </p>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onInstallLocal(detectedPath)}
-                  className="rounded-lg bg-copper-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-copper-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  Import Found Model
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onConfirmDetected()}
+                    className="rounded-lg bg-copper-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-copper-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Confirm &amp; Import Found Model
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onInstallLocal(detectedPath, true)}
+                    className="rounded-lg border border-amber-600 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-600/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Import as Custom (Unverified)
+                  </button>
+                </div>
               </div>
             ) : (
               <p className="text-neutral-400">
@@ -149,6 +165,19 @@ export default function BaseModelGateModal({
           >
             Choose Model File...
           </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void chooseModelFile(true)}
+            className="rounded-lg border border-amber-600 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-600/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Choose File as Custom (Unverified)...
+          </button>
+          <p className="text-xs text-neutral-500">
+            custom_unverified import: registers a local file with is_compulsory_base
+            = 0 and verified = false. It is not labeled as the official coPPeR
+            base model.
+          </p>
 
           <div>
             <p className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-neutral-400">
@@ -180,8 +209,9 @@ export default function BaseModelGateModal({
         </div>
 
         <p className="mt-4 text-xs text-neutral-500">
-          The imported model is validated (format header + SHA-256) and pinned
-          as your protected coPPeR base model, which cannot be deleted.
+          Official downloads and imports are validated (format header + SHA-256)
+          and must match the frozen official allowlist. A verified base model is
+          pinned as your protected coPPeR base model and cannot be deleted.
         </p>
       </div>
     </div>

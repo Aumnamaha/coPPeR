@@ -4,7 +4,7 @@
  * chat-to-edit workspace. Coordinates `set_overlay_hidden` whenever a
  * modal/drawer opens so the WebView2 overlay never bleeds over native UI.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   ApplyOutcome,
   BaseModelStatus,
@@ -64,7 +64,6 @@ export default function App() {
   const [reclaiming, setReclaiming] = useState(false);
   const [installingEngine, setInstallingEngine] = useState(false);
   const [configuringEngine, setConfiguringEngine] = useState(false);
-  const autoSetupTried = useRef(false);
 
   const activeModel = models.find((m) => m.is_active) ?? null;
   const baseInstalled = baseStatus?.installed === true;
@@ -127,7 +126,7 @@ export default function App() {
 
   useEffect(() => {
     void (async () => {
-      const status = await refreshBaseStatus();
+      await refreshBaseStatus();
       await refreshModels();
       await refreshDocuments();
       await refreshBackend();
@@ -141,37 +140,43 @@ export default function App() {
       } catch {
         /* VRAM telemetry unavailable in this environment */
       }
-      // Automatic base-model setup at start: local model, then official
-      // weights, then a local GGUF fallback. No user upload is needed.
-      if (status && !status.installed && !autoSetupTried.current) {
-        autoSetupTried.current = true;
-        setInstallingBase(true);
-        setBaseError(null);
-        try {
-          await invokeCmd("auto_setup_copper_base");
-          await refreshBaseStatus();
-          await refreshModels();
-        } catch (err) {
-          const message = `Base model install failed: ${String(err)}`;
-          setBaseError(message);
-          setNotice(message);
-        } finally {
-          setInstallingBase(false);
-        }
-      }
     })().catch(() => setNotice("Failed to initialize desktop state."));
   }, [refreshBaseStatus, refreshModels, refreshDocuments, refreshBackend]);
 
   /* ---------------- base model gate ---------------- */
 
-  const installBase = async (sourcePath: string | null, url?: string) => {
+  const installBase = async (
+    sourcePath: string | null,
+    url?: string,
+    customUnverified = false,
+  ) => {
     setInstallingBase(true);
     setBaseError(null);
     try {
       await invokeCmd("install_copper_base", {
         sourcePath: sourcePath ?? null,
         url: url ?? null,
+        customUnverified,
       });
+      await refreshBaseStatus();
+      await refreshModels();
+    } catch (err) {
+      const message = `Base model install failed: ${String(err)}`;
+      setBaseError(message);
+      setNotice(message);
+    } finally {
+      setInstallingBase(false);
+    }
+  };
+
+  /* Explicit user confirmation for the coPPeR model found on disk. The
+     backend checks it against the frozen official SHA-256 allowlist and
+     never downloads or enrolls arbitrary local GGUFs as the official base. */
+  const confirmDetectedBase = async () => {
+    setInstallingBase(true);
+    setBaseError(null);
+    try {
+      await invokeCmd("auto_setup_copper_base");
       await refreshBaseStatus();
       await refreshModels();
     } catch (err) {
@@ -676,7 +681,10 @@ export default function App() {
         <BaseModelGateModal
           status={baseStatus}
           busy={installingBase}
-          onInstallLocal={(p) => void installBase(p)}
+          onConfirmDetected={() => void confirmDetectedBase()}
+          onInstallLocal={(p, custom) =>
+            void installBase(p, undefined, custom === true)
+          }
           onInstallFromUrl={(u) => void installBase(null, u)}
           error={baseError}
         />
