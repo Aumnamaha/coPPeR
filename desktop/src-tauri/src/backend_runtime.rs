@@ -27,6 +27,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -849,112 +852,510 @@ pub fn active_gguf_model_path(conn: &Connection) -> Option<PathBuf> {
 /* Mode C — one-click llama.cpp runtime installer                      */
 /* ------------------------------------------------------------------ */
 
-/// Selects the right llama.cpp release asset for this OS/arch. Pure and
-/// unit-tested: prefers CUDA builds on Windows with an NVIDIA GPU, falls
-/// back to CPU; macOS ARM64 and Linux x64 are matched by tag substrings.
-pub fn select_release_asset(
-    assets: &[String],
-    os: &str,
-    arch: &str,
-    nvidia_gpu: bool,
-) -> Option<String> {
-    let matches = |a: &str, tag: &str| a.to_lowercase().ends_with(".zip") && a.contains(tag);
-    if os == "windows" {
-        if arch == "x64" {
-            if nvidia_gpu {
-                if let Some(a) = assets
-                    .iter()
-                    .find(|a| matches(a, "win-cuda") && matches(a, "x64"))
-                {
-                    return Some(a.clone());
-                }
-            }
-            // CPU build: any win x64 zip that is NOT a CUDA build.
-            return assets
-                .iter()
-                .filter(|a| !a.to_lowercase().contains("cuda"))
-                .find(|a| matches(a, "win") && matches(a, "x64"))
-                .cloned();
-        }
-        if arch == "arm64" {
-            return assets
-                .iter()
-                .find(|a| matches(a, "win") && matches(a, "arm64"))
-                .cloned();
-        }
-    } else if os == "macos" {
-        if arch == "arm64" {
-            return assets.iter().find(|a| matches(a, "macos-arm64")).cloned();
-        }
-        return assets.iter().find(|a| matches(a, "macos")).cloned();
-    } else if os == "linux" {
-        if arch == "x64" {
-            return assets
-                .iter()
-                .find(|a| matches(a, "ubuntu-x64") || (matches(a, "linux") && matches(a, "x64")))
-                .cloned();
-        }
-        if arch == "arm64" {
-            return assets
-                .iter()
-                .find(|a| matches(a, "ubuntu") && matches(a, "arm64"))
-                .cloned();
-        }
-    }
-    None
+/// Pinned llama.cpp release tag. The installer never queries
+/// `releases/latest`; it downloads only the fixed assets below.
+pub const LLAMA_RELEASE_TAG: &str = "b7000";
+const LLAMA_RELEASE_BASE_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download";
+const ALLOWED_RUNTIME_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com"];
+const MAX_RUNTIME_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_ARCHIVE_ENTRIES: usize = 2000;
+const MAX_ENTRY_UNCOMPRESSED_BYTES: u64 = 300 * 1024 * 1024;
+const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 100;
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+const RUNTIME_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RUNTIME_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One pinned llama.cpp release archive for a target platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedRuntimeAsset {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub cuda: bool,
+    pub asset_name: &'static str,
+    /// Expected lowercase hex SHA-256. An empty value means the digest is not
+    /// frozen in this repository yet; an empty digest fails closed.
+    pub sha256: &'static str,
 }
 
-fn download_to_file(url: &str, dest: &Path) -> Result<u64, String> {
-    let mut resp = reqwest::blocking::get(url).map_err(|e| format!("download failed: {e}"))?;
+/// Pinned per-platform release manifest. Asset names are fixed in this file
+/// and never taken from an API response or redirect.
+pub const LLAMA_RELEASE_MANIFEST: &[PinnedRuntimeAsset] = &[
+    PinnedRuntimeAsset {
+        os: "windows",
+        arch: "x64",
+        cuda: true,
+        asset_name: "llama-b7000-bin-win-cuda-12.4-x64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "windows",
+        arch: "x64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-win-x64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "windows",
+        arch: "arm64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-win-arm64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "macos",
+        arch: "arm64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-macos-arm64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "macos",
+        arch: "x64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-macos-x64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "linux",
+        arch: "x64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-ubuntu-x64.zip",
+        sha256: "",
+    },
+    PinnedRuntimeAsset {
+        os: "linux",
+        arch: "arm64",
+        cuda: false,
+        asset_name: "llama-b7000-bin-ubuntu-arm64.zip",
+        sha256: "",
+    },
+];
+
+/// Selects the pinned release asset for this OS/arch from the manifest.
+pub fn pinned_runtime_asset(os: &str, arch: &str, nvidia_gpu: bool) -> Option<PinnedRuntimeAsset> {
+    let want_cuda = os == "windows" && arch == "x64" && nvidia_gpu;
+    LLAMA_RELEASE_MANIFEST
+        .iter()
+        .copied()
+        .find(|asset| asset.os == os && asset.arch == arch && asset.cuda == want_cuda)
+}
+
+/// Builds the pinned download URL for a manifest asset.
+pub fn pinned_runtime_url(asset: &PinnedRuntimeAsset) -> String {
+    format!(
+        "{LLAMA_RELEASE_BASE_URL}/{LLAMA_RELEASE_TAG}/{}",
+        asset.asset_name
+    )
+}
+
+fn current_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Allows only HTTPS URLs on an explicit host allowlist, with no embedded
+/// credentials.
+pub fn validate_https_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err(format!("refusing a non-HTTPS URL: {url}"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("download URL must not contain credentials".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "download URL has no host".to_string())?;
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return Err(format!(
+            "download host '{host}' is not in the allowed host list"
+        ));
+    }
+    Ok(())
+}
+
+fn restricted_redirect_policy(allowed_hosts: &'static [&'static str]) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_DOWNLOAD_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        match validate_https_url(attempt.url(), allowed_hosts) {
+            Ok(()) => attempt.follow(),
+            Err(_) => attempt.error("redirect target is not an allowed HTTPS host"),
+        }
+    })
+}
+
+fn build_runtime_http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent("coPPeR-Desktop")
+        .connect_timeout(RUNTIME_CONNECT_TIMEOUT)
+        .timeout(RUNTIME_READ_TIMEOUT)
+        .redirect(restricted_redirect_policy(ALLOWED_RUNTIME_HOSTS))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))
+}
+
+/// Streams an allowed HTTPS URL into `dest`, enforcing the download byte cap
+/// and deleting the partial file on any error.
+pub fn download_runtime_archive(url: &str, dest: &Path) -> Result<u64, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid download URL: {e}"))?;
+    validate_https_url(&parsed, ALLOWED_RUNTIME_HOSTS)?;
+    let client = build_runtime_http_client()?;
+    let mut resp = client
+        .get(parsed)
+        .send()
+        .map_err(|e| format!("download failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("download failed with status {}", resp.status()));
     }
-    let mut file = std::fs::File::create(dest).map_err(|e| format!("cannot create file: {e}"))?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_RUNTIME_DOWNLOAD_BYTES {
+            return Err(format!(
+                "download is {len} bytes, above the cap of {MAX_RUNTIME_DOWNLOAD_BYTES} bytes"
+            ));
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create bin dir: {e}"))?;
+    }
+    let _ = std::fs::remove_file(dest);
+    let result = (|| -> Result<u64, String> {
+        let mut file =
+            std::fs::File::create(dest).map_err(|e| format!("cannot create file: {e}"))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let read = resp
+                .read(&mut buf)
+                .map_err(|e| format!("download stream error: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            total = total
+                .checked_add(read as u64)
+                .ok_or_else(|| "download size overflow".to_string())?;
+            if total > MAX_RUNTIME_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "download exceeds the cap of {MAX_RUNTIME_DOWNLOAD_BYTES} bytes"
+                ));
+            }
+            file.write_all(&buf[..read])
+                .map_err(|e| format!("write failed: {e}"))?;
+        }
+        file.sync_all().map_err(|e| format!("sync failed: {e}"))?;
+        Ok(total)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
+/// Streams a file through SHA-256 and returns lowercase hex.
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open archive: {e}"))?;
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
-    let mut total: u64 = 0;
     loop {
-        let read = resp
+        let read = file
             .read(&mut buf)
-            .map_err(|e| format!("download stream error: {e}"))?;
+            .map_err(|e| format!("cannot read archive: {e}"))?;
         if read == 0 {
             break;
         }
-        file.write_all(&buf[..read])
-            .map_err(|e| format!("write failed: {e}"))?;
-        total += read as u64;
+        hasher.update(&buf[..read]);
     }
-    file.sync_all().map_err(|e| format!("sync failed: {e}"))?;
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// Fails closed on a missing, malformed, or mismatched pinned digest.
+pub fn verify_pinned_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return Err(
+            "no pinned SHA-256 digest is frozen for this release asset; refusing to continue"
+                .to_string(),
+        );
+    }
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("pinned SHA-256 digest is malformed".to_string());
+    }
+    if actual_hex.trim().to_ascii_lowercase() != expected {
+        return Err(format!(
+            "SHA-256 mismatch: expected {expected}, got {actual_hex}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates one archive entry against traversal, per-entry size, total size,
+/// and compression-ratio limits. Returns the running uncompressed total.
+pub fn check_archive_entry_limits(
+    name: &str,
+    uncompressed: u64,
+    compressed: u64,
+    running_total: u64,
+) -> Result<u64, String> {
+    if name.is_empty() {
+        return Err("archive contains an entry with an empty name".to_string());
+    }
+    if name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return Err(format!("archive entry has an unsafe path: {name}"));
+    }
+    if name
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .any(|c| c == ".." || c == ".")
+    {
+        return Err(format!("archive entry attempts path traversal: {name}"));
+    }
+    if uncompressed > MAX_ENTRY_UNCOMPRESSED_BYTES {
+        return Err(format!(
+            "archive entry {name} exceeds the per-entry size limit"
+        ));
+    }
+    if uncompressed > compressed.saturating_mul(MAX_COMPRESSION_RATIO) {
+        return Err(format!(
+            "archive entry {name} exceeds the compression-ratio limit"
+        ));
+    }
+    let total = running_total
+        .checked_add(uncompressed)
+        .ok_or_else(|| "archive size overflow".to_string())?;
+    if total > MAX_TOTAL_UNCOMPRESSED_BYTES {
+        return Err(format!(
+            "archive exceeds the total decompressed size limit of {MAX_TOTAL_UNCOMPRESSED_BYTES} bytes"
+        ));
+    }
     Ok(total)
 }
 
-/// Extracts `llama-server[.exe]` out of a llama.cpp release zip into `dest_dir`.
-pub fn extract_llama_server(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("cannot create bin dir: {e}"))?;
-    let reader = std::io::Cursor::new(zip_bytes.to_vec());
+/// `true` when a file basename is part of the llama-server runtime set:
+/// the server binary plus its required shared libraries.
+pub fn is_runtime_binary_name(name: &str, os: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if os == "windows" {
+        return lower == "llama-server.exe"
+            || ((lower.starts_with("ggml") || lower.starts_with("llama"))
+                && lower.ends_with(".dll"));
+    }
+    lower == "llama-server"
+        || ((lower.starts_with("libllama") || lower.starts_with("libggml"))
+            && (lower.contains(".so") || lower.ends_with(".dylib")))
+}
+
+/// Extracts the runtime files into `staging_dir`, rejecting traversal and
+/// bomb-style archives. Removes the staging directory on any error.
+pub fn extract_runtime_archive(
+    archive_path: &Path,
+    staging_dir: &Path,
+    os: &str,
+) -> Result<Vec<PathBuf>, String> {
+    match extract_runtime_archive_inner(archive_path, staging_dir, os) {
+        Ok(files) => Ok(files),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            Err(err)
+        }
+    }
+}
+
+fn extract_runtime_archive_inner(
+    archive_path: &Path,
+    staging_dir: &Path,
+    os: &str,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(staging_dir).map_err(|e| format!("cannot create staging dir: {e}"))?;
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| format!("cannot open release archive: {e}"))?;
     let mut archive =
-        zip::ZipArchive::new(reader).map_err(|e| format!("invalid release archive: {e}"))?;
-    let target_name = llama_server_file_name();
+        zip::ZipArchive::new(file).map_err(|e| format!("invalid release archive: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "release archive has {} entries, above the limit of {MAX_ARCHIVE_ENTRIES}",
+            archive.len()
+        ));
+    }
+    let mut declared_total: u64 = 0;
+    let mut actual_total: u64 = 0;
+    let mut extracted = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("archive entry error: {e}"))?;
-        let name = entry.name().to_lowercase();
-        let matches = name.rsplit('/').next().unwrap_or("") == target_name
-            || name.ends_with(&format!("/bin/{target_name}"))
-            || name.ends_with(target_name);
-        if !matches || entry.is_dir() {
+        let raw_name = entry.name().to_string();
+        let uncompressed = entry.size();
+        let compressed = entry.compressed_size();
+        declared_total =
+            check_archive_entry_limits(&raw_name, uncompressed, compressed, declared_total)?;
+        if entry.is_dir() {
             continue;
         }
-        let dest = dest_dir.join(llama_server_file_name());
+        if entry.enclosed_name().is_none() {
+            return Err(format!("archive entry attempts path traversal: {raw_name}"));
+        }
+        let base = raw_name.rsplit('/').next().unwrap_or("").to_string();
+        if !is_runtime_binary_name(&base, os) {
+            continue;
+        }
+        let dest = staging_dir.join(&base);
         let mut out = std::fs::File::create(&dest)
             .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("extract failed: {e}"))?;
-        out.sync_all().map_err(|e| format!("sync failed: {e}"))?;
-        return Ok(dest);
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut written_entry: u64 = 0;
+        loop {
+            let read = entry
+                .read(&mut buf)
+                .map_err(|e| format!("extract failed for {base}: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            written_entry = written_entry
+                .checked_add(read as u64)
+                .ok_or_else(|| "archive entry size overflow".to_string())?;
+            if written_entry > uncompressed {
+                return Err(format!(
+                    "archive entry {base} is larger than its declared size"
+                ));
+            }
+            actual_total = actual_total
+                .checked_add(read as u64)
+                .ok_or_else(|| "archive size overflow".to_string())?;
+            if actual_total > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "release archive exceeds the total limit of {MAX_TOTAL_UNCOMPRESSED_BYTES} bytes"
+                ));
+            }
+            out.write_all(&buf[..read])
+                .map_err(|e| format!("extract failed for {base}: {e}"))?;
+        }
+        out.sync_all()
+            .map_err(|e| format!("sync failed for {base}: {e}"))?;
+        extracted.push(dest);
     }
-    Err(format!(
-        "{target_name} not found in the downloaded llama.cpp release archive"
-    ))
+    if extracted.is_empty() {
+        return Err("the downloaded llama.cpp archive contains no runtime files".to_string());
+    }
+    Ok(extracted)
+}
+
+fn rollback_swaps(committed: &[(PathBuf, Option<PathBuf>)]) {
+    for (final_path, backup) in committed.iter().rev() {
+        let _ = std::fs::remove_file(final_path);
+        if let Some(backup) = backup {
+            let _ = std::fs::rename(backup, final_path);
+        }
+    }
+}
+
+/// Moves every staged runtime file into `bin_dir`. Existing files are moved
+/// aside first and restored if any later step fails, so a working binary is
+/// never clobbered by a failed swap.
+fn swap_staged_files(staging_dir: &Path, bin_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(bin_dir).map_err(|e| format!("cannot create bin dir: {e}"))?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(staging_dir)
+        .map_err(|e| format!("cannot read staging dir: {e}"))?
+        .flatten()
+    {
+        if entry.path().is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err("staging directory is empty".to_string());
+    }
+    names.sort();
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for name in &names {
+        let staged = staging_dir.join(name);
+        let final_path = bin_dir.join(name);
+        let backup = bin_dir.join(format!(".{name}.old"));
+        let had_existing = final_path.exists();
+        if had_existing {
+            let _ = std::fs::remove_file(&backup);
+            if let Err(e) = std::fs::rename(&final_path, &backup) {
+                rollback_swaps(&committed);
+                return Err(format!(
+                    "cannot move existing {} aside: {e}",
+                    final_path.display()
+                ));
+            }
+        }
+        if let Err(e) = std::fs::rename(&staged, &final_path) {
+            if had_existing {
+                let _ = std::fs::rename(&backup, &final_path);
+            }
+            rollback_swaps(&committed);
+            return Err(format!("cannot install {}: {e}", final_path.display()));
+        }
+        committed.push((final_path, had_existing.then_some(backup)));
+    }
+    for (_, backup) in &committed {
+        if let Some(backup) = backup {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    Ok(committed.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Extracts the archive into a staging directory, then atomically swaps the
+/// runtime files into `bin_dir`. Returns the installed llama-server path.
+pub fn install_runtime_from_archive(
+    archive_path: &Path,
+    bin_dir: &Path,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(bin_dir).map_err(|e| format!("cannot create bin dir: {e}"))?;
+    let os = current_os();
+    let staging = bin_dir.join(format!(".llama-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let extracted = extract_runtime_archive(archive_path, &staging, os)?;
+    let target = staging.join(llama_server_file_name());
+    if !extracted.iter().any(|path| path == &target) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "{} not found in the downloaded llama.cpp release archive",
+            llama_server_file_name()
+        ));
+    }
+    let installed = match swap_staged_files(&staging, bin_dir) {
+        Ok(files) => files,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    };
+    let _ = std::fs::remove_dir_all(&staging);
+    installed
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name == llama_server_file_name())
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| "llama-server was not staged".to_string())
 }
 
 /// Mode C installer: resolves the latest official llama.cpp release for the
@@ -985,11 +1386,15 @@ pub fn install_local_inference_runtime_impl(
         crate::vram_guard::SystemVramEnv.query_vram().is_some()
     };
 
+    let asset = pinned_runtime_asset(os, arch, nvidia_gpu).ok_or_else(|| {
+        format!("no pinned llama.cpp release asset matches {os}/{arch} on this system")
+    })?;
+    let url = pinned_runtime_url(&asset);
     let emit = |phase: &str, message: &str| {
         let _ = app.emit(
             "copper://model-install-progress",
             serde_json::json!({
-                "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
+                "url": url.as_str(),
                 "phase": phase,
                 "received_bytes": 0u64,
                 "total_bytes": serde_json::Value::Null,
@@ -1001,56 +1406,57 @@ pub fn install_local_inference_runtime_impl(
 
     emit(
         "resolving",
-        "Resolving the latest llama.cpp release for this system…",
+        "Resolving the pinned llama.cpp release for this system…",
     );
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("coPPeR-Desktop")
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
-    let release: serde_json::Value = client
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("cannot reach the llama.cpp release feed: {e}"))?
-        .json()
-        .map_err(|e| format!("release feed parse error: {e}"))?;
-    let assets: Vec<String> = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let asset_name = select_release_asset(&assets, os, arch, nvidia_gpu).ok_or_else(|| {
-        format!("no llama.cpp release archive matches {os}/{arch} on this system")
-    })?;
-    let base_url = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(asset_name.as_str()))
-        })
-        .and_then(|v| v.get("browser_download_url").and_then(|u| u.as_str()))
-        .ok_or_else(|| "release asset download URL missing".to_string())?;
+    if asset.sha256.trim().is_empty() {
+        return Err(format!(
+            "no pinned SHA-256 digest is frozen for {} (release {}); refusing to download an unverified runtime",
+            asset.asset_name, LLAMA_RELEASE_TAG
+        ));
+    }
+    let bin_dir = app_bin_dir().ok_or_else(|| "APPDATA is not set on this system".to_string())?;
+    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("cannot create bin dir: {e}"))?;
+    let archive_path = bin_dir.join("llama-runtime-download.tmp");
 
     emit(
         "downloading",
-        &format!("Downloading {asset_name} from the official llama.cpp releases…"),
+        &format!(
+            "Downloading {} from the pinned llama.cpp release {}…",
+            asset.asset_name, LLAMA_RELEASE_TAG
+        ),
     );
-    let bin_dir = app_bin_dir().ok_or_else(|| "APPDATA is not set on this system".to_string())?;
-    let archive_path = std::env::temp_dir().join(&asset_name);
-    download_to_file(base_url, &archive_path)?;
+    if let Err(err) = download_runtime_archive(&url, &archive_path) {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(err);
+    }
+
+    emit(
+        "verifying",
+        "Verifying the pinned SHA-256 digest of the downloaded archive…",
+    );
+    let actual_sha = match sha256_file_hex(&archive_path) {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = verify_pinned_sha256(&actual_sha, asset.sha256) {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(err);
+    }
 
     emit(
         "extracting",
-        "Extracting llama-server into the coPPeR app folder…",
+        "Extracting llama-server and its runtime libraries into a staging folder…",
     );
-    let zip_bytes =
-        std::fs::read(&archive_path).map_err(|e| format!("cannot read archive: {e}"))?;
-    let llama_path = extract_llama_server(&zip_bytes, &bin_dir)?;
+    let llama_path = match install_runtime_from_archive(&archive_path, &bin_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(err);
+        }
+    };
     let _ = std::fs::remove_file(&archive_path);
 
     // Persist the freshly installed engine and start it immediately.
@@ -1139,50 +1545,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asset_selection_windows_cuda_preferred() {
-        let assets = vec![
-            "llama-b7000-bin-win-cuda-12.4-x64.zip".to_string(),
-            "llama-b7000-bin-win-x64.zip".to_string(),
-            "llama-b7000-bin-ubuntu-x64.zip".to_string(),
-            "llama-b7000-bin-macos-arm64.zip".to_string(),
-        ];
+    fn pinned_manifest_selection_uses_fixed_tag_and_assets() {
+        let cuda = pinned_runtime_asset("windows", "x64", true).unwrap();
+        assert_eq!(cuda.asset_name, "llama-b7000-bin-win-cuda-12.4-x64.zip");
+        assert!(cuda.cuda);
+        let cpu = pinned_runtime_asset("windows", "x64", false).unwrap();
+        assert_eq!(cpu.asset_name, "llama-b7000-bin-win-x64.zip");
         assert_eq!(
-            select_release_asset(&assets, "windows", "x64", true).as_deref(),
-            Some("llama-b7000-bin-win-cuda-12.4-x64.zip")
+            pinned_runtime_asset("linux", "x64", true)
+                .unwrap()
+                .asset_name,
+            "llama-b7000-bin-ubuntu-x64.zip"
         );
-        // Without an NVIDIA GPU the CPU build is selected.
         assert_eq!(
-            select_release_asset(&assets, "windows", "x64", false).as_deref(),
-            Some("llama-b7000-bin-win-x64.zip")
+            pinned_runtime_asset("macos", "arm64", false)
+                .unwrap()
+                .asset_name,
+            "llama-b7000-bin-macos-arm64.zip"
         );
+        assert!(pinned_runtime_asset("windows", "arm64", false).is_some());
+        assert!(pinned_runtime_asset("solaris", "x64", false).is_none());
+        let url = pinned_runtime_url(&cpu);
+        assert!(url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/b7000/"));
+        assert!(!url.contains("latest"));
     }
 
     #[test]
-    fn asset_selection_other_platforms() {
-        let assets = vec![
-            "llama-b7000-bin-macos-arm64.zip".to_string(),
-            "llama-b7000-bin-ubuntu-x64.zip".to_string(),
-            "llama-b7000-bin-win-x64.zip".to_string(),
-        ];
-        assert_eq!(
-            select_release_asset(&assets, "macos", "arm64", false).as_deref(),
-            Some("llama-b7000-bin-macos-arm64.zip")
-        );
-        assert_eq!(
-            select_release_asset(&assets, "linux", "x64", false).as_deref(),
-            Some("llama-b7000-bin-ubuntu-x64.zip")
-        );
-        assert_eq!(
-            select_release_asset(&assets, "windows", "arm64", false),
-            None
-        );
+    fn https_url_validation_rejects_non_https_and_unknown_hosts() {
+        let ok = reqwest::Url::parse(
+            "https://github.com/ggml-org/llama.cpp/releases/download/b7000/a.zip",
+        )
+        .unwrap();
+        assert!(validate_https_url(&ok, ALLOWED_RUNTIME_HOSTS).is_ok());
+        let cdn = reqwest::Url::parse("https://objects.githubusercontent.com/x").unwrap();
+        assert!(validate_https_url(&cdn, ALLOWED_RUNTIME_HOSTS).is_ok());
+        let http = reqwest::Url::parse("http://github.com/x").unwrap();
+        assert!(validate_https_url(&http, ALLOWED_RUNTIME_HOSTS).is_err());
+        let evil = reqwest::Url::parse("https://evil.example/x").unwrap();
+        assert!(validate_https_url(&evil, ALLOWED_RUNTIME_HOSTS).is_err());
+        let creds = reqwest::Url::parse("https://user:pass@github.com/x").unwrap();
+        assert!(validate_https_url(&creds, ALLOWED_RUNTIME_HOSTS).is_err());
     }
 
     #[test]
-    fn asset_selection_rejects_non_zip_and_empty() {
-        let assets = vec!["llama-b7000-bin-win-x64.tar.gz".to_string()];
-        assert_eq!(select_release_asset(&assets, "windows", "x64", false), None);
-        assert_eq!(select_release_asset(&[], "windows", "x64", false), None);
+    fn pinned_sha256_verification_fails_closed() {
+        let digest = "a".repeat(64);
+        assert!(verify_pinned_sha256(&digest, "")
+            .unwrap_err()
+            .contains("no pinned SHA-256"));
+        assert!(verify_pinned_sha256(&digest, "abc")
+            .unwrap_err()
+            .contains("malformed"));
+        assert!(verify_pinned_sha256(&digest, &"b".repeat(64))
+            .unwrap_err()
+            .contains("mismatch"));
+        assert!(verify_pinned_sha256(&digest, &digest.to_uppercase()).is_ok());
+        assert!(LLAMA_RELEASE_MANIFEST
+            .iter()
+            .all(|asset| asset.sha256.is_empty() || asset.sha256.len() == 64));
     }
 
     #[test]
@@ -1197,37 +1617,107 @@ mod tests {
     }
 
     #[test]
-    fn zip_extraction_pulls_llama_server_from_nested_dir() {
+    fn archive_limits_reject_traversal_and_zip_bombs() {
+        assert!(check_archive_entry_limits("llama-server.exe", 10, 5, 0).is_ok());
+        assert!(check_archive_entry_limits("../evil.dll", 10, 5, 0).is_err());
+        assert!(check_archive_entry_limits("a/../../evil.dll", 10, 5, 0).is_err());
+        assert!(check_archive_entry_limits("/abs/evil.dll", 10, 5, 0).is_err());
+        assert!(check_archive_entry_limits("C:/evil.dll", 10, 5, 0).is_err());
+        assert!(check_archive_entry_limits("a\\evil.dll", 10, 5, 0).is_err());
+        assert!(check_archive_entry_limits("bomb.dll", 101, 1, 0).is_err());
+        assert!(check_archive_entry_limits(
+            "big.dll",
+            MAX_ENTRY_UNCOMPRESSED_BYTES + 1,
+            MAX_ENTRY_UNCOMPRESSED_BYTES + 1,
+            0
+        )
+        .is_err());
+        assert!(check_archive_entry_limits("b.dll", 10, 10, MAX_TOTAL_UNCOMPRESSED_BYTES).is_err());
+    }
+
+    #[test]
+    fn runtime_binary_names_include_server_and_shared_libraries() {
+        assert!(is_runtime_binary_name("llama-server.exe", "windows"));
+        assert!(is_runtime_binary_name("ggml-cpu.dll", "windows"));
+        assert!(is_runtime_binary_name("llama.dll", "windows"));
+        assert!(!is_runtime_binary_name("README.md", "windows"));
+        assert!(is_runtime_binary_name("llama-server", "linux"));
+        assert!(is_runtime_binary_name("libllama.so", "linux"));
+        assert!(is_runtime_binary_name("libggml-cpu.so", "linux"));
+        assert!(!is_runtime_binary_name("llama.dll", "linux"));
+    }
+
+    #[test]
+    fn runtime_archive_extracts_server_and_libs_then_swaps_atomically() {
         let dir = std::env::temp_dir().join(format!("copper-br-extract-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        // Build a zip in memory containing llama-server.exe in a nested bin/.
-        let mut buf = Vec::new();
+        let archive = dir.join("release.zip");
+        let server = llama_server_file_name();
+        let prefix = "llama-b7000-bin/bin/";
+        let (lib_a, lib_b): (&str, &str) = if cfg!(target_os = "windows") {
+            ("ggml-cpu.dll", "llama.dll")
+        } else {
+            ("libggml-cpu.so", "libllama.so")
+        };
         {
-            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
             let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("llama-b7000-bin-win-x64/bin/llama-server.exe", options)
-                .unwrap();
-            writer.write_all(b"fake-server-binary").unwrap();
-            writer
-                .start_file("llama-b7000-bin-win-x64/README.md", options)
-                .unwrap();
-            writer.write_all(b"readme").unwrap();
+            for (name, data) in [
+                (
+                    format!("{prefix}{server}"),
+                    b"fake-server-binary".as_slice(),
+                ),
+                (format!("{prefix}{lib_a}"), b"fake-lib-a".as_slice()),
+                (format!("{prefix}{lib_b}"), b"fake-lib-b".as_slice()),
+                (format!("{prefix}README.md"), b"readme".as_slice()),
+            ] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
             writer.finish().unwrap();
         }
 
-        let dest = dir.join("bin");
-        let extracted = extract_llama_server(&buf, &dest).unwrap();
-        assert!(extracted.is_file());
-        assert_eq!(
-            extracted.file_name().unwrap().to_string_lossy(),
-            llama_server_file_name()
+        let bin_dir = dir.join("bin-out");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join(server), b"existing-working").unwrap();
+
+        let installed = install_runtime_from_archive(&archive, &bin_dir).unwrap();
+        assert_eq!(installed.file_name().unwrap().to_string_lossy(), server);
+        assert_eq!(std::fs::read(&installed).unwrap(), b"fake-server-binary");
+        assert_eq!(std::fs::read(bin_dir.join(lib_a)).unwrap(), b"fake-lib-a");
+        assert_eq!(std::fs::read(bin_dir.join(lib_b)).unwrap(), b"fake-lib-b");
+        assert!(!bin_dir.join("README.md").exists());
+        assert!(!bin_dir.join(format!(".{server}.old")).exists());
+        assert!(!bin_dir
+            .join(format!(".llama-staging-{}", std::process::id()))
+            .exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_archive_rejects_zip_slip_entries() {
+        let dir = std::env::temp_dir().join(format!("copper-br-slip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("slip.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("../evil.dll", options).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        let bin_dir = dir.join("bin");
+        let err = install_runtime_from_archive(&archive, &bin_dir).unwrap_err();
+        assert!(
+            err.contains("traversal") || err.contains("unsafe"),
+            "unexpected error: {err}"
         );
-        let content = std::fs::read(&extracted).unwrap();
-        assert_eq!(content, b"fake-server-binary");
+        assert!(!bin_dir.join("evil.dll").exists());
+        assert!(!dir.join("evil.dll").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
