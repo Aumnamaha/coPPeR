@@ -85,7 +85,15 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from file_safety import (
+    atomic_temp_path,
+    atomic_write_bytes,
+    atomic_write_text,
+    read_bytes_capped,
+)
 from model import CopperConfig
+
+MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # GGUF v3 constants (official spec)
@@ -633,12 +641,14 @@ def export_gguf(
     # (_name_or_path, architectures, model_type, torch_dtype, ...) are kept.
     hf_config.update(config.to_dict())
 
-    with open(str(hf_dir / "config.json"), "w", encoding="utf-8", newline="\n") as f:
-        json.dump(hf_config, f, indent=2)
+    atomic_write_text(
+        hf_dir / "config.json", json.dumps(hf_config, indent=2) + "\n"
+    )
 
-    import shutil
-
-    shutil.copy2(str(tokenizer_path), str(hf_dir / "tokenizer.json"))
+    atomic_write_bytes(
+        hf_dir / "tokenizer.json",
+        read_bytes_capped(tokenizer_path, MAX_TOKENIZER_BYTES),
+    )
 
     # model.safetensors: standard HF LlamaForCausalLM key layout, bfloat16.
     from safetensors.torch import save_file as save_safetensors
@@ -653,7 +663,8 @@ def export_gguf(
         else:
             new_key = f"model.{key}"
         hf_tensors[new_key] = value.to(torch.bfloat16)
-    save_safetensors(hf_tensors, str(hf_dir / "model.safetensors"))
+    with atomic_temp_path(hf_dir / "model.safetensors") as tmp_st:
+        save_safetensors(hf_tensors, str(tmp_st))
     print(f"HF-compatible directory: {hf_dir} (model.safetensors written)")
 
     # -----------------------------------------------------------------------
@@ -702,19 +713,21 @@ def export_gguf(
     for pos, offset in zip(offset_positions, offsets):
         struct.pack_into("<Q", info_buf, pos, offset)
 
-    # Pass 2: stream header + metadata + tensor info + padding + tensor blobs.
-    with open(str(gguf_path), "wb") as f:
-        f.write(header)
-        f.write(meta_buf)
-        f.write(info_buf)
-        f.write(b"\x00" * (data_start - prefix_len))
-        for (_name, t, ggml_type), offset in zip(tensor_specs, offsets):
-            blob = _tensor_payload_bytes(t, ggml_type)
-            f.write(blob)
-            end = offset + len(blob)
-            pad = _align_up(end) - end
-            if pad:
-                f.write(b"\x00" * pad)
+    # Pass 2: stream header + metadata + tensor info + padding + tensor blobs
+    # through a temporary file, then atomically replace the final artifact.
+    with atomic_temp_path(gguf_path) as tmp_gguf:
+        with open(tmp_gguf, "wb") as f:
+            f.write(header)
+            f.write(meta_buf)
+            f.write(info_buf)
+            f.write(b"\x00" * (data_start - prefix_len))
+            for (_name, t, ggml_type), offset in zip(tensor_specs, offsets):
+                blob = _tensor_payload_bytes(t, ggml_type)
+                f.write(blob)
+                end = offset + len(blob)
+                pad = _align_up(end) - end
+                if pad:
+                    f.write(b"\x00" * pad)
 
     file_size = gguf_path.stat().st_size
     print(

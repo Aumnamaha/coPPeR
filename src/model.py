@@ -23,6 +23,21 @@ import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F
 
+try:
+    from .file_safety import (
+        atomic_temp_path,
+        atomic_write_text,
+        read_text_capped,
+    )
+except ImportError:
+    from file_safety import (
+        atomic_temp_path,
+        atomic_write_text,
+        read_text_capped,
+    )
+
+MAX_CONFIG_BYTES = 1024 * 1024
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -214,8 +229,7 @@ class CopperConfig:
         cfg_path = ckpt_dir / "config.json"
         if not cfg_path.exists():
             raise FileNotFoundError(f"No config.json in {ckpt_dir}")
-        with open(str(cfg_path), encoding="utf-8") as f:
-            return cls.from_dict(json.load(f))
+        return cls.from_dict(json.loads(read_text_capped(cfg_path, MAX_CONFIG_BYTES)))
 
 
 # ---------------------------------------------------------------------------
@@ -1088,10 +1102,13 @@ class CopperForCausalLM(nn.Module):
         from safetensors.torch import save_file
 
         state_dict = self.state_dict()
-        save_file(state_dict, str(save_dir / "model.safetensors"))
+        with atomic_temp_path(save_dir / "model.safetensors") as tmp_st:
+            save_file(state_dict, str(tmp_st))
 
-        with open(save_dir / "config.json", "w", encoding="utf-8") as f:
-            json.dump(self.config.__dict__, f, indent=2)
+        atomic_write_text(
+            save_dir / "config.json",
+            json.dumps(self.config.to_dict(), indent=2),
+        )
 
     @classmethod
     def from_pretrained(
@@ -1102,8 +1119,9 @@ class CopperForCausalLM(nn.Module):
     ) -> CopperForCausalLM:
         """Load model weights (safetensors) and config from load_dir."""
         load_dir = Path(load_dir)
-        with open(load_dir / "config.json", encoding="utf-8") as f:
-            cfg_dict = json.load(f)
+        cfg_dict = json.loads(
+            read_text_capped(load_dir / "config.json", MAX_CONFIG_BYTES)
+        )
         config = CopperConfig.from_dict(cfg_dict)
         model = cls(config).to(dtype).to(device)
 

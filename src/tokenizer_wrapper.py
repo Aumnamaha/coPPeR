@@ -11,6 +11,13 @@ from pathlib import Path
 
 import tokenizers
 
+try:
+    from .file_safety import atomic_temp_path, atomic_write_text
+except ImportError:
+    from file_safety import atomic_temp_path, atomic_write_text
+
+MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
+
 SPECIAL_TOKENS: list[str] = [
     "<|pad|>",
     "<|unk|>",
@@ -45,12 +52,20 @@ class CopperTokenizer:
     """Wraps a trained ``tokenizers.Tokenizer`` with coPPeR conventions."""
 
     def __init__(self, tokenizer_path: str | Path) -> None:
+        tokenizer_path = Path(tokenizer_path)
+        if not tokenizer_path.is_file():
+            raise FileNotFoundError(f"Tokenizer file not found: {tokenizer_path}")
+        if tokenizer_path.stat().st_size > MAX_TOKENIZER_BYTES:
+            raise ValueError(
+                f"Tokenizer file is too large (limit {MAX_TOKENIZER_BYTES} bytes)"
+            )
         self._tok = tokenizers.Tokenizer.from_file(str(tokenizer_path))
         vocab = self._tok.get_vocab()
         for i, tok_str in enumerate(SPECIAL_TOKENS):
-            assert (
-                tok_str in vocab
-            ), f"Special token {tok_str!r} not found at expected ID {i}"
+            if tok_str not in vocab:
+                raise ValueError(
+                    f"Special token {tok_str!r} not found at expected ID {i}"
+                )
         self.pad_token_id: int = 0
         self.eos_token_id: int = 3
 
@@ -276,7 +291,8 @@ def save_tokenizer(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    tok.save(str(out_dir / "copper_tokenizer.json"), pretty=True)
+    with atomic_temp_path(out_dir / "copper_tokenizer.json") as tmp_tok:
+        tok.save(str(tmp_tok), pretty=True)
 
     cfg: dict = {
         "model_type": "bpe",
@@ -285,8 +301,9 @@ def save_tokenizer(
     }
     if config_overrides:
         cfg.update(config_overrides)
-    with open(out_dir / "tokenizer_config.json", "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    atomic_write_text(
+        out_dir / "tokenizer_config.json", json.dumps(cfg, indent=2)
+    )
 
 
 def load_tokenizer(path: str | Path) -> CopperTokenizer:
