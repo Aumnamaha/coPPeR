@@ -50,9 +50,12 @@ import random
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+MAX_TEACHER_RESPONSE_BYTES = 4 * 1024 * 1024
 
 DEFAULT_ENDPOINT = "http://192.168.56.1:1234/v1"
 DEFAULT_MODEL = "qwen-35b"
@@ -367,6 +370,30 @@ def validate_multi_turn_record(record: Any) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so POST bodies never follow to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirects are disabled", headers, fp
+        )
+
+
+def _validate_teacher_endpoint(endpoint: str) -> str:
+    """Return a cleaned http(s) endpoint URL or raise ValueError."""
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValueError("teacher endpoint must not be empty")
+    cleaned = endpoint.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("teacher endpoint must use http or https")
+    if not parsed.hostname:
+        raise ValueError("teacher endpoint must include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("teacher endpoint must not include credentials")
+    return cleaned.rstrip("/")
+
+
 def call_teacher(
     endpoint: str,
     model: str,
@@ -375,7 +402,9 @@ def call_teacher(
     timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
     """Query the OpenAI-compatible teacher endpoint and return the reply text."""
-    url = endpoint.rstrip("/") + "/chat/completions"
+    if timeout is None or timeout <= 0:
+        raise ValueError("timeout must be positive")
+    url = _validate_teacher_endpoint(endpoint) + "/chat/completions"
     payload = {
         "model": model,
         "messages": [
@@ -391,8 +420,12 @@ def call_teacher(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(MAX_TEACHER_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_TEACHER_RESPONSE_BYTES:
+        raise ValueError("teacher response exceeds size limit")
+    data = json.loads(raw.decode("utf-8"))
     return str(data["choices"][0]["message"]["content"])
 
 

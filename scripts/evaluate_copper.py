@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from data_schemas import validate_teacher_output
+from file_safety import atomic_write_text
 from model import CopperConfig, CopperForCausalLM
 
 
@@ -385,8 +386,7 @@ def main() -> None:
 
     out_path = Path(args.out_report)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(out_path), "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+    atomic_write_text(out_path, json.dumps(report, indent=2) + "\n")
 
     print(f"\nReport saved to {out_path}")
     return report

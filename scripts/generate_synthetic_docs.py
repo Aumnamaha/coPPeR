@@ -40,7 +40,10 @@ import random
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
+
+MAX_TEACHER_RESPONSE_BYTES = 4 * 1024 * 1024
 
 DOC_CATEGORIES = [
     "invoice_receipt",
@@ -1076,11 +1079,27 @@ def load_existing_ids(output_path):
     return seen
 
 
+def _validate_teacher_endpoint(endpoint: str) -> str:
+    """Return a cleaned http(s) endpoint URL or raise ValueError."""
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValueError("teacher endpoint must not be empty")
+    cleaned = endpoint.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("teacher endpoint must use http or https")
+    if not parsed.hostname:
+        raise ValueError("teacher endpoint must include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("teacher endpoint must not include credentials")
+    return cleaned
+
+
 def _teacher_content(args, index: int) -> str | None:
     """Best-effort teacher call; returns None on any failure (never raises)."""
     try:
         import requests
 
+        endpoint = _validate_teacher_endpoint(args.endpoint)
         category = DOC_CATEGORIES[index % len(DOC_CATEGORIES)]
         body = {
             "model": args.model,
@@ -1099,9 +1118,32 @@ def _teacher_content(args, index: int) -> str | None:
             "temperature": 0.85,
             "max_tokens": 2400,
         }
-        resp = requests.post(args.endpoint, json=body, timeout=min(args.timeout, 45))
-        resp.raise_for_status()
-        msg = resp.json()["choices"][0]["message"]
+        resp = requests.post(
+            endpoint,
+            json=body,
+            timeout=min(args.timeout, 45),
+            allow_redirects=False,
+            stream=True,
+        )
+        try:
+            if resp.is_redirect or 300 <= resp.status_code < 400:
+                raise ValueError("teacher endpoint returned a redirect")
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_TEACHER_RESPONSE_BYTES:
+                    raise ValueError("teacher response exceeds size limit")
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        msg = data["choices"][0]["message"]
         raw = (msg.get("reasoning_content") or msg.get("content", "")).strip()
         return raw if len(raw) > 400 else None
     except (OSError, ValueError, KeyError, TypeError, ImportError) as exc:

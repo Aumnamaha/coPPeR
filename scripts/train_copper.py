@@ -235,7 +235,7 @@ def load_checkpoint(
 
     ckpt_path = stages[0]
     model = CopperForCausalLM.from_pretrained(ckpt_path, device=device, dtype=dtype)
-    state = torch.load(ckpt_path / "trainer_state.pt", weights_only=False)
+    state = torch.load(ckpt_path / "trainer_state.pt", weights_only=True)
     return model, state
 
 

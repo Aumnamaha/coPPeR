@@ -22,7 +22,12 @@ import sys
 from pathlib import Path
 
 
-def run_step(label: str, cmd: list[str], skip_if_exists: Path | None = None) -> bool:
+def run_step(
+    label: str,
+    cmd: list[str],
+    skip_if_exists: Path | None = None,
+    timeout: float = 7200.0,
+) -> bool:
     """Run a pipeline step. Return True on success."""
     if skip_if_exists is not None and skip_if_exists.exists():
         print(f"  [SKIP] {label} (output already exists)")
@@ -33,13 +38,18 @@ def run_step(label: str, cmd: list[str], skip_if_exists: Path | None = None) -> 
     print(f"{'='*60}")
     print(f"Command: {' '.join(cmd)}")
 
-    result = subprocess.run(
-        cmd,
-        check=False,
-        capture_output=False,
-        text=True,
-        cwd=str(Path(__file__).resolve().parent.parent),
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=False,
+            text=True,
+            cwd=str(Path(__file__).resolve().parent.parent),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"\nERROR: {label} timed out after {timeout} seconds")
+        return False
 
     if result.returncode != 0:
         print(f"\nERROR: {label} failed with exit code {result.returncode}")

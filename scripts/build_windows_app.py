@@ -21,6 +21,36 @@ def _root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _safe_rmtree(target: Path, allowed_root: Path) -> bool:
+    """Remove *target* only when it is a real directory inside *allowed_root*.
+
+    Refuses symlinks/junctions and paths outside the allowed root so cleanup
+    can never delete files outside the build directory.
+    """
+    import shutil as _shutil
+
+    target = Path(target)
+    try:
+        root_resolved = Path(allowed_root).resolve()
+        is_reparse = target.is_symlink() or getattr(
+            target, "is_junction", lambda: False
+        )()
+        if is_reparse:
+            print("[FAIL] Refusing to delete reparse point: " + str(target))
+            return False
+        resolved = target.resolve()
+    except OSError as exc:
+        print("[FAIL] Cannot resolve cleanup target: " + str(exc))
+        return False
+    if resolved == root_resolved or root_resolved not in resolved.parents:
+        print("[FAIL] Refusing to delete path outside build dir: " + str(target))
+        return False
+    if not resolved.exists():
+        return True
+    _shutil.rmtree(str(resolved))
+    return True
+
+
 def check_assets(root: Path) -> list[str]:
     """Verify all required files exist."""
     needed = [
@@ -375,10 +405,10 @@ def cmd_build(root: Path) -> int:
     )
 
     # Clean previous build artifacts (dist/coPPeR and spec)
-    if dist_dir.exists():
-        import shutil as _shutil_import
-
-        _shutil_import.rmtree(str(dist_dir))
+    if dist_dir.exists() or dist_dir.is_symlink():
+        if not _safe_rmtree(dist_dir, root / "dist"):
+            print("[FAIL] Refusing unsafe dist cleanup. Aborting build.")
+            return 1
     spec_path.unlink(missing_ok=True)
 
     # Build datas list: workspace_ui, src + third-party packages (cffi,
@@ -606,38 +636,41 @@ def cmd_build(root: Path) -> int:
     # Live launch verification: run coPPeR.exe for 4 seconds
     print("\n[INFO] Live launch test: running coPPeR.exe for 4s...")
     try:
-        proc = subprocess.Popen(
-            [str(exe_path), "--no-embedded-server"],
-            cwd=str(dist_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        import time as _time
+        import tempfile as _tempfile
 
-        _time.sleep(4)
-        if proc.poll() is None:
-            print("[OK] coPPeR.exe stayed alive for 4s (no encodings crash)")
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        else:
-            rc = proc.returncode
-            stderr_text = (
-                proc.stderr.read().decode("utf-8", errors="replace")
-                if proc.stderr
-                else ""
+        with _tempfile.TemporaryFile() as _stderr_file:
+            proc = subprocess.Popen(
+                [str(exe_path), "--no-embedded-server"],
+                cwd=str(dist_dir),
+                stdout=subprocess.DEVNULL,
+                stderr=_stderr_file,
             )
-            print(
-                "[FAIL] coPPeR.exe exited with code "
-                + str(rc)
-                + " (possible stdlib/encodings error)"
-            )
-            if stderr_text.strip():
-                for line in stderr_text.strip().splitlines()[:5]:
-                    print("  ERR: " + line)
-            return 1
+            import time as _time
+
+            _time.sleep(4)
+            if proc.poll() is None:
+                print("[OK] coPPeR.exe stayed alive for 4s (no encodings crash)")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            else:
+                rc = proc.returncode
+                _stderr_file.seek(0)
+                stderr_text = _stderr_file.read(65536).decode(
+                    "utf-8", errors="replace"
+                )
+                print(
+                    "[FAIL] coPPeR.exe exited with code "
+                    + str(rc)
+                    + " (possible stdlib/encodings error)"
+                )
+                if stderr_text.strip():
+                    for line in stderr_text.strip().splitlines()[:5]:
+                        print("  ERR: " + line)
+                return 1
     except OSError:
         pass
 
