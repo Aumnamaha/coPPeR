@@ -13,6 +13,7 @@ interface Props {
   onInstallLocal: (sourcePath: string | null) => void;
   onInstallFromUrl: (url: string) => void;
   busy: boolean;
+  error?: string | null;
 }
 
 const OFFICIAL_WEIGHTS_URL =
@@ -23,9 +24,10 @@ export default function BaseModelGateModal({
   onInstallLocal,
   onInstallFromUrl,
   busy,
+  error,
 }: Props) {
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [downloadUrl, setDownloadUrl] = useState("");
+  const [downloadUrl, setDownloadUrl] = useState(OFFICIAL_WEIGHTS_URL);
   const [pickNotice, setPickNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -129,6 +131,15 @@ export default function BaseModelGateModal({
           </div>
         )}
 
+        {error && (
+          <div
+            className="mb-4 rounded-lg border border-red-700 bg-red-900/20 p-3 text-xs text-red-200"
+            role="alert"
+          >
+            {error}
+          </div>
+        )}
+
         <div className="flex flex-col gap-4">
           <button
             type="button"
@@ -153,8 +164,13 @@ export default function BaseModelGateModal({
               />
               <button
                 type="button"
-                disabled={busy || downloadUrl.trim().length === 0}
-                onClick={() => onInstallFromUrl(downloadUrl.trim())}
+                disabled={busy}
+                onClick={() => {
+                  setPickNotice(null);
+                  onInstallFromUrl(
+                    downloadUrl.trim() || OFFICIAL_WEIGHTS_URL,
+                  );
+                }}
                 className="shrink-0 rounded-lg border border-copper-600 px-4 py-2 text-sm font-semibold text-copper-300 transition hover:bg-copper-600/20 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Download &amp; Verify

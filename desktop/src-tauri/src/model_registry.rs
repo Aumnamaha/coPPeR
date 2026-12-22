@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, State};
 use crate::AppState;
 
 pub const COPPER_BASE_MODEL_ID: &str = "copper-1b-base";
+pub const OFFICIAL_WEIGHTS_URL: &str =
+    "https://github.com/Aumnamaha/coPPeR/releases/latest/download/copper-1b-q8_0.gguf";
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const GGUF_EXPECTED_VERSION: u32 = 3;
 pub const KEYRING_SERVICE: &str = "coPPeR-Desktop";
@@ -771,6 +773,20 @@ pub fn install_or_import_copper_base(
         copy_file_with_progress(app, &src, &dest)?
     };
 
+    finalize_installed_base(app, state, &dest, &dest_name, total_bytes, None)
+}
+
+/// Stages 2–4 of base-model install: validate, hash, register as the
+/// compulsory base model and activate. `display_name` overrides the default
+/// `coPPeR-1B (...)` label (used for the local GGUF fallback).
+fn finalize_installed_base(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    dest: &Path,
+    dest_name: &str,
+    total_bytes: u64,
+    display_name: Option<String>,
+) -> Result<InstalledModel, String> {
     // Stage 2: validate the model file (GGUF v3 header or checkpoint).
     emit_progress(
         app,
@@ -782,7 +798,7 @@ pub fn install_or_import_copper_base(
             "Validating model file…",
         ),
     );
-    validate_model_file(&dest)?;
+    validate_model_file(dest)?;
 
     // Stage 3: SHA-256.
     emit_progress(
@@ -795,7 +811,7 @@ pub fn install_or_import_copper_base(
             "Computing SHA-256…",
         ),
     );
-    let sha = sha256_file(&dest).map_err(|e| format!("SHA-256 failed: {e}"))?;
+    let sha = sha256_file(dest).map_err(|e| format!("SHA-256 failed: {e}"))?;
 
     // Stage 4: register + activate.
     emit_progress(
@@ -810,23 +826,23 @@ pub fn install_or_import_copper_base(
     );
     // PyTorch/Safetensors checkpoints are tagged with the `copper_pytorch`
     // runtime; GGUF weights keep the classic `copper_base` source.
-    let pytorch = is_pytorch_checkpoint(&dest);
+    let pytorch = is_pytorch_checkpoint(dest);
     let source = if pytorch {
         ModelSource::CopperPytorch
     } else {
         ModelSource::CopperBase
     };
-    let quantization = quantization_from_file_name(&dest_name);
-    let name = if pytorch {
-        format!(
+    let quantization = quantization_from_file_name(dest_name);
+    let name = match display_name {
+        Some(label) => label,
+        None if pytorch => format!(
             "coPPeR ({})",
             quantization.clone().unwrap_or_else(|| "PyTorch".into())
-        )
-    } else {
-        format!(
+        ),
+        None => format!(
             "coPPeR-1B ({})",
             quantization.clone().unwrap_or_else(|| "GGUF".into())
-        )
+        ),
     };
     let record = NewModelRecord {
         id: COPPER_BASE_MODEL_ID.to_string(),
@@ -869,6 +885,108 @@ pub fn install_or_import_copper_base(
         discovered: false,
         reachable: true,
     })
+}
+
+/// Finds a usable local chat GGUF (for example an LM Studio download) to use
+/// as the base model when no coPPeR weights exist anywhere.
+pub fn detect_fallback_gguf() -> Option<PathBuf> {
+    let Some(profile) = std::env::var_os("USERPROFILE") else {
+        return None;
+    };
+    let mut files = Vec::new();
+    collect_gguf_files(
+        &PathBuf::from(&profile).join(".lmstudio").join("models"),
+        &mut files,
+        5,
+    );
+    collect_gguf_files(
+        &PathBuf::from(&profile).join("Downloads"),
+        &mut files,
+        3,
+    );
+    files.retain(|path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let big_enough = fs::metadata(path)
+            .map(|m| m.len() >= 64 * 1024 * 1024)
+            .unwrap_or(false);
+        big_enough
+            && !name.contains("embed")
+            && !name.contains("vision")
+            && !name.starts_with("copper")
+    });
+    files.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.contains("instruct") || name.contains("chat") {
+            0
+        } else {
+            1
+        }
+    });
+    files.into_iter().next()
+}
+
+/// Copies a local fallback GGUF into the models folder under a `copper-` name
+/// and installs it as the compulsory base model.
+fn install_fallback_gguf(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    src: &Path,
+) -> Result<InstalledModel, String> {
+    let original = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "model.gguf".to_string());
+    let dest_name = format!("copper-fallback-{original}");
+    let dest = state.models_dir.join(&dest_name);
+    emit_progress(
+        app,
+        &progress_event(
+            &dest.display().to_string(),
+            "copying",
+            0,
+            None,
+            "Copying local fallback model…",
+        ),
+    );
+    let total_bytes = copy_file_with_progress(app, src, &dest)?;
+    finalize_installed_base(
+        app,
+        state,
+        &dest,
+        &dest_name,
+        total_bytes,
+        Some(format!("Local fallback model ({original})")),
+    )
+}
+
+/// Automatic base-model setup run at app start:
+/// 1. import a local `copper*` model file when one exists;
+/// 2. otherwise download the official weights from GitHub;
+/// 3. if the download has no file (404), use a local GGUF already on this PC.
+pub fn auto_install_copper_base(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<InstalledModel, String> {
+    if let Some(found) = detect_copper_base(state) {
+        return install_or_import_copper_base(app, state, Some(&found.display().to_string()), None);
+    }
+    let official_error =
+        match install_or_import_copper_base(app, state, None, Some(OFFICIAL_WEIGHTS_URL)) {
+            Ok(model) => return Ok(model),
+            Err(err) => err,
+        };
+    if let Some(fallback) = detect_fallback_gguf() {
+        return install_fallback_gguf(app, state, &fallback);
+    }
+    Err(format!(
+        "{official_error}. No local GGUF model was found to use as a fallback either."
+    ))
 }
 
 fn progress_event(
@@ -962,7 +1080,13 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
     // Blocking download (no timeout: large GGUF files may take a while).
     let mut resp = reqwest::blocking::get(url).map_err(|e| format!("download failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("download failed with status {}", resp.status()));
+        let status = resp.status();
+        let hint = if status.as_u16() == 404 {
+            " — the URL has no model file (no weights published at this link)"
+        } else {
+            ""
+        };
+        return Err(format!("download failed with status {status}{hint}"));
     }
     let total = resp.content_length();
     let file = File::create(dest).map_err(|e| e.to_string())?;
@@ -974,9 +1098,14 @@ fn download_gguf(app: &tauri::AppHandle, url: &str, dest: &Path) -> Result<u64, 
         received: 0,
         last_emit: 0,
     };
-    let received = resp
-        .copy_to(&mut writer)
-        .map_err(|e| format!("download stream error: {e}"))?;
+    let received = match resp.copy_to(&mut writer) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            return Err(format!("download stream error: {e}"));
+        }
+    };
     Ok(received)
 }
 
@@ -1037,6 +1166,14 @@ pub fn get_base_model_status(state: State<'_, AppState>) -> Result<BaseModelStat
                 .to_string(),
         }),
     }
+}
+
+#[tauri::command]
+pub fn auto_setup_copper_base(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<InstalledModel, String> {
+    auto_install_copper_base(&app, state.inner())
 }
 
 #[tauri::command]

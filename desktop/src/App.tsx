@@ -4,7 +4,7 @@
  * chat-to-edit workspace. Coordinates `set_overlay_hidden` whenever a
  * modal/drawer opens so the WebView2 overlay never bleeds over native UI.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ApplyOutcome,
   BaseModelStatus,
@@ -54,6 +54,7 @@ export default function App() {
   const [showModels, setShowModels] = useState(false);
   const [showDownloads, setShowDownloads] = useState(false);
   const [installingBase, setInstallingBase] = useState(false);
+  const [baseError, setBaseError] = useState<string | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
   const [uploadBusy, setUploadBusy] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -63,6 +64,7 @@ export default function App() {
   const [reclaiming, setReclaiming] = useState(false);
   const [installingEngine, setInstallingEngine] = useState(false);
   const [configuringEngine, setConfiguringEngine] = useState(false);
+  const autoSetupTried = useRef(false);
 
   const activeModel = models.find((m) => m.is_active) ?? null;
   const baseInstalled = baseStatus?.installed === true;
@@ -125,7 +127,7 @@ export default function App() {
 
   useEffect(() => {
     void (async () => {
-      await refreshBaseStatus();
+      const status = await refreshBaseStatus();
       await refreshModels();
       await refreshDocuments();
       await refreshBackend();
@@ -139,6 +141,24 @@ export default function App() {
       } catch {
         /* VRAM telemetry unavailable in this environment */
       }
+      // Automatic base-model setup at start: local model, then official
+      // weights, then a local GGUF fallback. No user upload is needed.
+      if (status && !status.installed && !autoSetupTried.current) {
+        autoSetupTried.current = true;
+        setInstallingBase(true);
+        setBaseError(null);
+        try {
+          await invokeCmd("auto_setup_copper_base");
+          await refreshBaseStatus();
+          await refreshModels();
+        } catch (err) {
+          const message = `Base model install failed: ${String(err)}`;
+          setBaseError(message);
+          setNotice(message);
+        } finally {
+          setInstallingBase(false);
+        }
+      }
     })().catch(() => setNotice("Failed to initialize desktop state."));
   }, [refreshBaseStatus, refreshModels, refreshDocuments, refreshBackend]);
 
@@ -146,6 +166,7 @@ export default function App() {
 
   const installBase = async (sourcePath: string | null, url?: string) => {
     setInstallingBase(true);
+    setBaseError(null);
     try {
       await invokeCmd("install_copper_base", {
         sourcePath: sourcePath ?? null,
@@ -154,7 +175,9 @@ export default function App() {
       await refreshBaseStatus();
       await refreshModels();
     } catch (err) {
-      setNotice(`Base model install failed: ${String(err)}`);
+      const message = `Base model install failed: ${String(err)}`;
+      setBaseError(message);
+      setNotice(message);
     } finally {
       setInstallingBase(false);
     }
@@ -655,6 +678,7 @@ export default function App() {
           busy={installingBase}
           onInstallLocal={(p) => void installBase(p)}
           onInstallFromUrl={(u) => void installBase(null, u)}
+          error={baseError}
         />
       )}
     </div>

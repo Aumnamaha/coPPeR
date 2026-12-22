@@ -267,6 +267,7 @@ pub fn run() {
             // model registry
             model_registry::get_base_model_status,
             model_registry::install_copper_base,
+            model_registry::auto_setup_copper_base,
             model_registry::list_available_models,
             model_registry::set_active_model,
             model_registry::delete_model,
