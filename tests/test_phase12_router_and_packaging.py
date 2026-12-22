@@ -1,5 +1,6 @@
-from tests.conftest import make_test_client
 #!/usr/bin/env python3
+from tests.conftest import make_test_client
+
 r"""Phase 12 tests: ModelRouter, /api/models endpoints, Arc A750 bundle, Launch_coPPeR.bat, build_windows_app.py."""
 
 import json
@@ -7,7 +8,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 # ---------------------------------------------------------------------------
 # Ensure app path is on sys.path for FastAPI imports

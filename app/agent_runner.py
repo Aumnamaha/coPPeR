@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 # ---------------------------------------------------------------------------
 # Enums & Data Models
@@ -224,7 +224,7 @@ class MultiAgentWorkRunner:
     # State-transition helpers
     # ------------------------------------------------------------------
 
-    _LEGAL_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
+    _LEGAL_TRANSITIONS: ClassVar[dict[JobStatus, set[JobStatus]]] = {
         JobStatus.PENDING: {JobStatus.RUNNING, JobStatus.CANCELLED},
         JobStatus.RUNNING: {
             JobStatus.AWAITING_APPROVAL,
@@ -403,8 +403,7 @@ class MultiAgentWorkRunner:
 
         # Cap max workers to prevent resource exhaustion
         max_workers = min(len(job.agents_subset), 4)
-        if max_workers < 1:
-            max_workers = 1
+        max_workers = max(max_workers, 1)
 
         try:
             with concurrent.futures.ThreadPoolExecutor(
@@ -565,7 +564,6 @@ class MultiAgentWorkRunner:
             raise RuntimeError("artifact store write failed: " + str(exc))
 
         # Cap title on disk to avoid unbounded filenames
-        pass
 
         job.status = JobStatus.APPROVED
         job.approved_at = datetime.now(UTC).isoformat()

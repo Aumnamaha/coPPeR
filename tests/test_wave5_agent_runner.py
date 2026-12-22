@@ -13,7 +13,7 @@ if str(ROOT / "src") not in sys.path:
 if str(ROOT / "app") not in sys.path:
     sys.path.insert(0, str(ROOT / "app"))
 
-from agent_runner import MultiAgentWorkRunner, JobStatus, MAX_CONCURRENT_JOBS
+from agent_runner import MAX_CONCURRENT_JOBS, JobStatus, MultiAgentWorkRunner
 
 
 @pytest.fixture()
@@ -177,29 +177,32 @@ class TestAuthEnforcement:
     """Verify agent HTTP routes enforce X-coPPeR-Token via middleware."""
 
     def test_local_auth_middleware_exists(self):
-        from local_auth import install_local_auth_middleware, get_session_token
+        from local_auth import get_session_token, install_local_auth_middleware
 
         assert callable(install_local_auth_middleware)
         assert callable(get_session_token)
 
     def test_token_check_rejects_missing(self):
-        from local_auth import get_session_token
         import hmac
+
+        from local_auth import get_session_token
 
         token = get_session_token()
         # A missing token should not match
         assert not hmac.compare_digest("", token)
 
     def test_token_check_rejects_invalid(self):
-        from local_auth import get_session_token
         import hmac
+
+        from local_auth import get_session_token
 
         token = get_session_token()
         assert not hmac.compare_digest("invalid-token", token)
 
     def test_token_check_accepts_valid(self):
-        from local_auth import get_session_token
         import hmac
+
+        from local_auth import get_session_token
 
         token = get_session_token()
         assert hmac.compare_digest(token, token)

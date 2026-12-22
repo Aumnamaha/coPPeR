@@ -37,10 +37,9 @@ class TestFileSafetyHelpers:
 
         target = tmp_path / "weights.safetensors"
         target.write_bytes(b"original")
-        with pytest.raises(RuntimeError):
-            with atomic_temp_path(target) as tmp:
-                tmp.write_bytes(b"partial")
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), atomic_temp_path(target) as tmp:
+            tmp.write_bytes(b"partial")
+            raise RuntimeError("boom")
         assert target.read_bytes() == b"original"
         leftovers = [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
         assert leftovers == []

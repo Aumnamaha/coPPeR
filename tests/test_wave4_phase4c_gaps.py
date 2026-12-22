@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -61,8 +58,7 @@ class TestStreamingCap:
                 self._chunks = [b"x" * (65536)] * 65  # ~4.25 MiB
 
             def iter_content(self, chunk_size=65536):
-                for c in self._chunks:
-                    yield c
+                yield from self._chunks
 
             def close(self):
                 pass
@@ -74,7 +70,6 @@ class TestStreamingCap:
         monkeypatch.setattr(requests, "post", lambda *a, **k: fake)
 
         # Import inside to avoid tkinter issues in headless.
-        import app.desktop_overlay as do
 
         # We can't easily instantiate CopperOverlay in headless, so test the
         # cap logic directly by replicating it.

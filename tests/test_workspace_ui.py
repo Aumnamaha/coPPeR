@@ -7,13 +7,14 @@ Covers:
 """
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.conftest import make_test_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -29,7 +30,6 @@ class TestWorkspaceHTML:
 
     def test_workspace_returns_html(self):
         """GET /workspace serves index.html with HTML 200."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -82,7 +82,6 @@ class TestWorkspaceHTML:
 
     def test_workspace_css_exists_and_valid(self):
         """GET /workspace/styles.css returns valid CSS."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -97,7 +96,6 @@ class TestWorkspaceHTML:
 
     def test_workspace_js_exists_and_valid(self):
         """GET /workspace/app.js returns valid JavaScript."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -125,7 +123,6 @@ class TestWorkspaceAPI:
             "app.editor_bridge.capture_highlighted_selection",
             return_value=mock_result,
         ):
-            from fastapi.testclient import TestClient
 
             client = make_test_client(_inf_mod.app)
             resp = client.post("/api/workspace/capture")
@@ -136,7 +133,6 @@ class TestWorkspaceAPI:
 
     def test_api_apply_disabled_by_default(self):
         """POST /api/workspace/apply is disabled unless COPPER_ENABLE_HTTP_PASTE=1."""
-        from fastapi.testclient import TestClient
 
         import app.inference_server as _inf_mod
 
@@ -156,7 +152,6 @@ class TestWorkspaceAPI:
 
         monkeypatch.setenv("COPPER_ENABLE_HTTP_PASTE", "1")
         with patch("app.editor_bridge.apply_selection_replacement", return_value=True):
-            from fastapi.testclient import TestClient
 
             client = make_test_client(_inf_mod.app)
             nonce_resp = client.get("/api/workspace/apply-nonce")
@@ -174,7 +169,6 @@ class TestWorkspaceAPI:
 
     def test_api_apply_rejects_empty_text(self, monkeypatch):
         """POST /api/workspace/apply returns 400 when text is missing."""
-        from fastapi.testclient import TestClient
 
         import app.inference_server as _inf_mod
 
@@ -227,7 +221,6 @@ class TestWorkspaceProtocolAPI:
 
     def test_protocol_inspect_returns_structured_report(self, tmp_path):
         """POST /api/protocol/inspect returns a Rule-1 structured report."""
-        from fastapi.testclient import TestClient
 
         from app.workspace_app import app as ws_app
 
@@ -245,7 +238,6 @@ class TestWorkspaceProtocolAPI:
 
     def test_protocol_inspect_missing_file_returns_404(self, tmp_path):
         """POST /api/protocol/inspect returns 404 for a missing in-workspace path."""
-        from fastapi.testclient import TestClient
 
         from app.workspace_app import app as ws_app
 
@@ -258,7 +250,6 @@ class TestWorkspaceProtocolAPI:
 
     def test_protocol_apply_backup_verify_and_content(self, tmp_path):
         """POST /api/protocol/apply creates a dated backup, edits, and verifies."""
-        from fastapi.testclient import TestClient
 
         from app.workspace_app import app as ws_app
 
@@ -290,7 +281,6 @@ class TestWorkspaceProtocolAPI:
 
     def test_protocol_apply_refuses_dwg_binary(self, tmp_path):
         """POST /api/protocol/apply refuses .dwg CAD binaries without writing."""
-        from fastapi.testclient import TestClient
 
         from app.workspace_app import app as ws_app
 
@@ -318,7 +308,6 @@ class TestSSEStreamingContract:
 
     def test_stream_returns_sse_content_type(self):
         """POST /v1/chat/completions with stream=True returns text/event-stream content-type."""
-        from fastapi.testclient import TestClient
 
         import app.inference_server as _inf_mod
 

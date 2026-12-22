@@ -7,7 +7,6 @@ Covers:
 """
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import os
 import sys
@@ -15,6 +14,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+from tests.conftest import make_test_client
 
 # Ensure src/app are on path for imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

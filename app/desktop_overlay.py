@@ -10,12 +10,15 @@ edit, and applies it in-place.
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Editor bridge imports
@@ -552,8 +555,8 @@ def main() -> None:
         # Drain any pending update threads before destroying
         try:
             overlay.root.after_cancel(overlay._after_id) if hasattr(overlay, "_after_id") else None
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logger.debug("operation failed", exc_info=True)
         overlay.root.destroy()
 
     overlay.root.protocol("WM_DELETE_WINDOW", on_closing)

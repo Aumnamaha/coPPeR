@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -79,7 +78,6 @@ class TestSafeRmtree:
             pass
 
         # Monkeypatch is_junction on Path instances via attribute.
-        orig = Path.is_junction if hasattr(Path, "is_junction") else None
 
         def fake_is_junction(self):
             return True
@@ -207,7 +205,6 @@ class TestCallTeacher:
             gps.call_teacher("ftp://host/v1", "m", "hi")
 
     def test_response_cap_enforced(self, monkeypatch):
-        import json as _json
 
         import scripts.generate_protocol_sft as gps
 

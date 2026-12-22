@@ -14,7 +14,7 @@ import pytest
 
 os.environ.setdefault("COPPER_SESSION_TOKEN", "test-session-token")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
 
 def make_test_client(app, **kwargs):

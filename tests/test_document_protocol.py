@@ -13,7 +13,6 @@ Covers:
 """
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import hashlib
 import json
@@ -22,6 +21,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import make_test_client
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
@@ -661,7 +662,6 @@ class TestMultiTurnProtocolSft:
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from fastapi.testclient import TestClient
 
 from app.inference_server import app as fastapi_app
 

@@ -140,8 +140,7 @@ def install_local_auth_middleware(app: Any) -> None:
             )
 
         protected_route = (
-            path.startswith("/api/")
-            or path.startswith("/v1/")
+            path.startswith(("/api/", "/v1/"))
             or path == "/edit/stream"
         )
         if protected_route and method in ("POST", "PUT", "PATCH"):

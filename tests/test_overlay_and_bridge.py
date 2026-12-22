@@ -8,13 +8,14 @@ Covers:
 """
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import ctypes
 import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import make_test_client
 
 # Ensure src is importable
 _sys_path = str(Path(__file__).resolve().parent.parent / "src")
@@ -302,7 +303,6 @@ class TestOverlayServerIntegration:
 
     def test_server_returns_503_without_model(self, monkeypatch):
         """When no model is loaded and CHECKPOINT_DIR not set, /v1/edit-span returns 503."""
-        from fastapi.testclient import TestClient
 
         # Ensure no checkpoint dir env var is set
         monkeypatch.delenv("CHECKPOINT_DIR", raising=False)
@@ -319,7 +319,6 @@ class TestOverlayServerIntegration:
 
     def test_server_error_message_is_actionable(self, monkeypatch):
         """Server errors include actionable details (not generic 'No response')."""
-        from fastapi.testclient import TestClient
 
         # Ensure no checkpoint dir env var is set so we get a clean 503
         monkeypatch.delenv("CHECKPOINT_DIR", raising=False)
@@ -338,7 +337,6 @@ class TestOverlayServerIntegration:
 
     def test_health_endpoint_returns_tools_spec(self):
         """GET /health returns non-sensitive metadata only."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -354,7 +352,6 @@ class TestHealthEndpointBackendMetadata:
 
     def test_health_returns_available_backends(self):
         """GET /health hides backend internals (no available_backends key)."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -368,7 +365,6 @@ class TestHealthEndpointBackendMetadata:
 
     def test_health_status_is_ok(self):
         """Health endpoint always returns status=ok when FastAPI is running."""
-        from fastapi.testclient import TestClient
 
         from app.inference_server import app as server_app
 
@@ -384,7 +380,6 @@ class TestChatCompletionsEndpoint:
 
     def test_chat_completions_503_without_model(self, monkeypatch):
         """Without model loaded, returns 503 with actionable detail."""
-        from fastapi.testclient import TestClient
 
         monkeypatch.delenv("CHECKPOINT_DIR", raising=False)
 
@@ -406,7 +401,6 @@ class TestChatCompletionsEndpoint:
     def test_chat_completions_stream_returns_streaming_response(self, monkeypatch):
         """With stream=True, endpoint returns a StreamingResponse (media_type text/event-stream)."""
         import torch
-        from fastapi.testclient import TestClient
 
         # Mock tokenizer and model to avoid actual inference
         mock_tokenizer = type(

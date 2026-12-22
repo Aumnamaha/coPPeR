@@ -715,19 +715,18 @@ def export_gguf(
 
     # Pass 2: stream header + metadata + tensor info + padding + tensor blobs
     # through a temporary file, then atomically replace the final artifact.
-    with atomic_temp_path(gguf_path) as tmp_gguf:
-        with open(tmp_gguf, "wb") as f:
-            f.write(header)
-            f.write(meta_buf)
-            f.write(info_buf)
-            f.write(b"\x00" * (data_start - prefix_len))
-            for (_name, t, ggml_type), offset in zip(tensor_specs, offsets):
-                blob = _tensor_payload_bytes(t, ggml_type)
-                f.write(blob)
-                end = offset + len(blob)
-                pad = _align_up(end) - end
-                if pad:
-                    f.write(b"\x00" * pad)
+    with atomic_temp_path(gguf_path) as tmp_gguf, open(tmp_gguf, "wb") as f:
+        f.write(header)
+        f.write(meta_buf)
+        f.write(info_buf)
+        f.write(b"\x00" * (data_start - prefix_len))
+        for (_name, t, ggml_type), offset in zip(tensor_specs, offsets):
+            blob = _tensor_payload_bytes(t, ggml_type)
+            f.write(blob)
+            end = offset + len(blob)
+            pad = _align_up(end) - end
+            if pad:
+                f.write(b"\x00" * pad)
 
     file_size = gguf_path.stat().st_size
     print(

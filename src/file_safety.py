@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 
 def read_bytes_capped(path: str | Path, max_bytes: int) -> bytes:
@@ -66,10 +66,9 @@ def atomic_temp_path(target: str | Path) -> Iterator[Path]:
 
 def atomic_write_bytes(target: str | Path, data: bytes) -> None:
     """Write *data* to *target* atomically (temp file + fsync + replace)."""
-    with atomic_temp_path(target) as tmp:
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
+    with atomic_temp_path(target) as tmp, open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
 
 
 def atomic_write_text(

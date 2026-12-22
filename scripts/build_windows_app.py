@@ -405,10 +405,9 @@ def cmd_build(root: Path) -> int:
     )
 
     # Clean previous build artifacts (dist/coPPeR and spec)
-    if dist_dir.exists() or dist_dir.is_symlink():
-        if not _safe_rmtree(dist_dir, root / "dist"):
-            print("[FAIL] Refusing unsafe dist cleanup. Aborting build.")
-            return 1
+    if (dist_dir.exists() or dist_dir.is_symlink()) and not _safe_rmtree(dist_dir, root / "dist"):
+        print("[FAIL] Refusing unsafe dist cleanup. Aborting build.")
+        return 1
     spec_path.unlink(missing_ok=True)
 
     # Build datas list: workspace_ui, src + third-party packages (cffi,

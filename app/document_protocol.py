@@ -79,7 +79,7 @@ def _validate_path_text(raw: str | Path) -> str:
             continue
         if part == "..":
             raise UnsafePathError("path traversal is not allowed")
-        if part.endswith(" ") or part.endswith("."):
+        if part.endswith((" ", ".")):
             raise UnsafePathError("trailing dots or spaces are not allowed")
         stem = part.split(".", 1)[0].rstrip(" ").upper()
         if stem in _WINDOWS_RESERVED_NAMES:
@@ -499,7 +499,7 @@ def _check_office_archive(p: Path, kind: str) -> None:
         # XXE: scan the head of every XML/rels part for entity declarations.
         for info in infos:
             lower = info.filename.lower()
-            if not (lower.endswith(".xml") or lower.endswith(".rels")):
+            if not lower.endswith((".xml", ".rels")):
                 continue
             try:
                 with zf.open(info) as fh:

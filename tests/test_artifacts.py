@@ -6,13 +6,14 @@ Covers:
 """
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import make_test_client
 
 # Ensure src and app are on path for local module imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -227,7 +228,6 @@ class TestApiListArtifacts:
 
     def test_list_returns_empty(self, api_store):
         """Empty store returns empty artifact list."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         # Reset the module-level cache so it picks up our tmp_path
@@ -248,7 +248,6 @@ class TestApiGetArtifact:
 
     def test_get_existing_artifact(self, api_store):
         """Fetching an existing slug returns the artifact data."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -267,7 +266,6 @@ class TestApiGetArtifact:
 
     def test_get_nonexistent_returns_404(self, api_store):
         """Fetching a missing slug returns HTTP 404."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -284,7 +282,6 @@ class TestApiCreateArtifact:
 
     def test_create_new_artifact(self, api_store):
         """Creating a new artifact returns success and slug."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -303,7 +300,6 @@ class TestApiCreateArtifact:
 
     def test_create_checklist_artifact(self, api_store):
         """Creating a checklist-type artifact sets correct type."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -330,7 +326,6 @@ class TestApiDeleteArtifact:
 
     def test_delete_existing(self, api_store):
         """Deleting an existing slug returns success."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -348,7 +343,6 @@ class TestApiDeleteArtifact:
 
     def test_delete_nonexistent_returns_404(self, api_store):
         """Deleting a missing slug returns HTTP 404."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod
@@ -365,7 +359,6 @@ class TestApiExportDocx:
 
     def test_export_docx_success(self, api_store):
         """Exporting valid content creates a .docx file."""
-        from fastapi.testclient import TestClient
 
         _store, tmp_path = api_store
         import app.inference_server as _inf_mod
@@ -388,7 +381,6 @@ class TestApiExportDocx:
 
     def test_export_docx_missing_output_returns_400(self, api_store):
         """Export without output_path returns HTTP 400."""
-        from fastapi.testclient import TestClient
 
         _store, _tmp = api_store
         import app.inference_server as _inf_mod

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.local_auth import get_session_token  # noqa: E402
+from app.local_auth import get_session_token
 
 
 def _auth_headers() -> dict[str, str]:
@@ -24,7 +24,7 @@ def _auth_headers() -> dict[str, str]:
 
 
 def _client(app, base_url="http://127.0.0.1:8088", headers=None, token=True):
-    hdrs = {} if headers is not None else {}
+    hdrs = {}
     if token:
         hdrs = {**_auth_headers(), **(headers or {})}
     elif headers is not None:
@@ -231,9 +231,10 @@ def test_model_router_rejects_arbitrary_endpoint_and_redirects(tmp_path, monkeyp
 
 
 def test_model_router_no_consent_no_document_egress(tmp_path, monkeypatch):
+    import requests
+
     import app.inference_server as inf_mod
     import app.model_router as mr_mod
-    import requests
 
     monkeypatch.setenv("COPPER_WORKSPACE_DIR", str(tmp_path))
     monkeypatch.delenv("COPPER_ALLOW_REMOTE_EGRESS", raising=False)
@@ -286,6 +287,7 @@ def test_package_imports_inference_server():
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
         env={**os.environ, "COPPER_SESSION_TOKEN": "import-check-token"},
     )
     assert result.returncode == 0, result.stderr

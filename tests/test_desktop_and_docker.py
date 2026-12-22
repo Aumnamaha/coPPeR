@@ -1,11 +1,12 @@
 r"""Tests for Phase 7: desktop overlay, editor bridge, inference server, Docker config."""
 
 from __future__ import annotations
-from tests.conftest import make_test_client
 
 import sys
 from pathlib import Path
 from unittest.mock import patch
+
+from tests.conftest import make_test_client
 
 # Ensure project root is on path
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -114,7 +115,6 @@ class TestInferenceServerEndpoints:
     """Test the FastAPI app endpoints with mocked model backend."""
 
     def setup_method(self) -> None:
-        from fastapi.testclient import TestClient
 
         # Import and create test client
         from app.inference_server import app as _app
