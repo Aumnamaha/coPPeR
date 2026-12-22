@@ -8,7 +8,7 @@
 //! the same 5 rules directly.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -294,6 +294,92 @@ fn prepare_backup_path_in(backup_dir: &Path, original: &Path, date: &str) -> Pat
     backup_dir.join(format!("{stem}_backup_{date}{ext}"))
 }
 
+fn unique_tmp_name(dir: &Path, target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()))
+}
+
+/// Writes `bytes` to `path` atomically (P1-020): a same-directory temp file
+/// is written and fsynced first, then renamed over the target so readers
+/// never observe a partially written document.
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = unique_tmp_name(dir, path);
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Writes a backup without ever overwriting an existing one (P1-020):
+/// the content is staged in a same-directory temp file (fsynced), then the
+/// backup name is claimed exclusively with `create_new(true)` — trying
+/// `<base>`, then `<stem>_1<ext>`, `<stem>_2<ext>`, … — and the temp file is
+/// atomically renamed over the claimed placeholder. Returns the final path.
+fn write_backup_exclusive(base: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = base.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "document".to_string());
+    let ext = base
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let tmp = unique_tmp_name(dir, base);
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    let mut counter = 0u32;
+    loop {
+        let candidate = if counter == 0 {
+            base.to_path_buf()
+        } else {
+            dir.join(format!("{stem}_{counter}{ext}"))
+        };
+        // Exclusive claim: fails with `AlreadyExists` when another backup
+        // already holds this name, in which case the next suffix is tried.
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => {}
+            Err(ref e) if e.kind() == ErrorKind::AlreadyExists => {
+                counter += 1;
+                continue;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        // The rename replaces the placeholder we just claimed, so the
+        // backup appears atomically with its full content.
+        match fs::rename(&tmp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) => {
+                let _ = fs::remove_file(&candidate);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+}
+
 pub fn today_date() -> String {
     // YYYY-MM-DD from the system clock (UTC+local mix is fine for a filename).
     let secs = SystemTime::now()
@@ -510,42 +596,53 @@ pub fn ingest_document(
         safe_name
     );
 
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    {
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO uploaded_documents
-                    (id, file_name, file_type, size_bytes, stored_path, rule_status,
-                     chunk_count, extraction_note, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(|e| e.to_string())?;
-        stmt.execute(params![
-            id,
-            safe_name,
-            file_extension(&safe_name),
-            bytes.len() as i64,
-            stored_path.display().to_string(),
-            rule_status_for(&safe_name),
-            chunks.len() as i64,
-            note,
-            now_iso(),
-        ])
-        .map_err(|e| e.to_string())?;
-    }
-    {
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO document_chunks_fts (doc_id, chunk_idx, file_name, content)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(|e| e.to_string())?;
-        for (idx, chunk) in chunks.iter().enumerate() {
-            stmt.execute(params![id, idx as i64, safe_name, chunk])
+    // P1-020: the document row and all FTS5 chunk rows commit in one
+    // transaction; if any part fails, the already-written file is removed so
+    // database rows and chunk/file state never diverge.
+    let tx_result = (|| -> Result<(), String> {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO uploaded_documents
+                        (id, file_name, file_type, size_bytes, stored_path, rule_status,
+                         chunk_count, extraction_note, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
                 .map_err(|e| e.to_string())?;
+            stmt.execute(params![
+                id,
+                safe_name,
+                file_extension(&safe_name),
+                bytes.len() as i64,
+                stored_path.display().to_string(),
+                rule_status_for(&safe_name),
+                chunks.len() as i64,
+                note,
+                now_iso(),
+            ])
+            .map_err(|e| e.to_string())?;
         }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO document_chunks_fts (doc_id, chunk_idx, file_name, content)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                stmt.execute(params![id, idx as i64, safe_name, chunk])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = tx_result {
+        // Roll the file system side back: a failed ingest leaves no orphan.
+        let _ = fs::remove_file(&stored_path);
+        return Err(err);
     }
-    tx.commit().map_err(|e| e.to_string())?;
 
     let file_type = file_extension(&safe_name);
     let rule_status = rule_status_for(&safe_name).to_string();
@@ -646,17 +743,26 @@ pub fn get_document(conn: &Connection, doc_id: &str) -> Option<UploadedDocument>
 
 pub fn delete_document_row(conn: &Connection, doc_id: &str) -> Result<(), String> {
     let doc = get_document(conn, doc_id).ok_or_else(|| "document not found".to_string())?;
+    // P1-020: chunk and row deletes commit atomically — a failure can never
+    // leave orphaned FTS chunks or a half-deleted document row behind.
+    {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM document_chunks_fts WHERE doc_id = ?1",
+            params![doc_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM uploaded_documents WHERE id = ?1",
+            params![doc_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    // The stored file is removed only after the DB commit: the worst case is
+    // an orphaned file on disk, never a dangling row pointing at chunks that
+    // no longer exist.
     let _ = fs::remove_file(&doc.stored_path);
-    conn.execute(
-        "DELETE FROM document_chunks_fts WHERE doc_id = ?1",
-        params![doc_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM uploaded_documents WHERE id = ?1",
-        params![doc_id],
-    )
-    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -791,16 +897,15 @@ pub fn apply_edit_local_in_dir(
         }
         None => prepare_backup_path(stored_path, &today_date()),
     };
-    fs::write(&backup, original.as_bytes())
+    // P1-020: exclusive, non-overwriting backup — when a same-day backup
+    // already exists a `_1`, `_2`, … suffix is used and the old backup is
+    // never clobbered.
+    let backup = write_backup_exclusive(&backup, original.as_bytes())
         .map_err(|e| format!("rule-2: backup creation failed: {e}"))?;
 
-    // Rule 4: write revised content.
-    let mut file =
-        fs::File::create(stored_path).map_err(|e| format!("cannot write document: {e}"))?;
-    file.write_all(revised.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
-    file.sync_all().map_err(|e| format!("sync failed: {e}"))?;
-    drop(file);
+    // Rule 4: write revised content atomically (same-dir temp + rename).
+    atomic_write_file(stored_path, revised.as_bytes())
+        .map_err(|e| format!("cannot write document: {e}"))?;
 
     // Rule 5: verify from disk.
     let verified_content =
@@ -1649,5 +1754,58 @@ mod tests {
         assert!(verify_applied_edit("hello FINAL", "DRAFT", "FINAL"));
         assert!(!verify_applied_edit("hello DRAFT FINAL", "DRAFT", "FINAL"));
         assert!(!verify_applied_edit("hello world", "DRAFT", "MISSING"));
+    }
+
+    #[test]
+    fn backup_is_never_overwritten_and_gets_unique_suffix() {
+        // P1-020: an existing same-day backup must survive untouched; the new
+        // backup lands on a `_1`-suffixed path and no temp files are left.
+        let dir = temp_dir("nobake");
+        let doc_path = dir.join("spec.md");
+        fs::write(&doc_path, "# Spec\n\nStatus: DRAFT\n").unwrap();
+        let existing = dir.join(format!("spec_backup_{}.md", today_date()));
+        fs::write(&existing, b"SENTINEL-ORIGINAL-BACKUP").unwrap();
+
+        let outcome = apply_edit_local(&doc_path, "spec.md", "DRAFT", "FINAL").unwrap();
+        assert!(outcome.ok, "apply should succeed: {}", outcome.message);
+
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            b"SENTINEL-ORIGINAL-BACKUP",
+            "existing backup must never be overwritten"
+        );
+        let new_backup = outcome.backup_path.clone().unwrap();
+        assert_ne!(Path::new(&new_backup), existing);
+        assert!(new_backup.contains("_backup_"));
+        assert!(
+            fs::read_to_string(&new_backup).unwrap().contains("DRAFT"),
+            "new backup keeps the pre-edit original"
+        );
+
+        // Rule 4 write is atomic: no `.tmp` leftovers in the directory.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn delete_document_row_removes_chunks_row_and_file_atomically() {
+        // P1-020: delete is transactional — row, chunks and file all go away
+        // together, and unknown ids fail without side effects.
+        let dir = temp_dir("delrow");
+        let conn = test_conn();
+        let doc = ingest_document(&conn, &dir, "notes.md", b"# Notes\n\nhello chunks\n").unwrap();
+        let stored = Path::new(&doc.stored_path).to_path_buf();
+        assert!(stored.is_file());
+
+        delete_document_row(&conn, &doc.id).unwrap();
+
+        assert!(get_document(&conn, &doc.id).is_none());
+        assert!(search_chunks(&conn, "hello chunks", 5).is_empty());
+        assert!(!stored.exists(), "stored file must be removed");
+        assert!(delete_document_row(&conn, "doc-ghost").is_err());
     }
 }

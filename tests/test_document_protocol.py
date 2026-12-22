@@ -784,5 +784,52 @@ class TestProtocolAPIEndpoints:
         assert resp.status_code == 404
 
 
+# ---------------------------------------------------------------------------
+# Wave 2 / P1-035 & P1-036 — atomic writes and exclusive backups
+# ---------------------------------------------------------------------------
+
+
+class TestAtomicWritesWave2:
+    def test_existing_backup_never_overwritten(self, md_file: Path, tmp_path: Path):
+        # P1-036: an existing same-day backup must survive; the new backup
+        # moves to the `_1`-suffixed name via exclusive creation.
+        bdir = tmp_path / "backups"
+        bdir.mkdir()
+        existing = bdir / "report_backup_2026-05-01.md"
+        existing.write_text("SENTINEL", encoding="utf-8")
+        backup = create_backup(md_file, backup_dir=bdir, date_str="2026-05-01")
+        assert backup.name == "report_backup_2026-05-01_1.md"
+        assert existing.read_text(encoding="utf-8") == "SENTINEL"
+
+    def test_repeated_backups_never_clobber(self, md_file: Path, tmp_path: Path):
+        # P1-036: five same-day backups keep five unique names and each file
+        # keeps the content it was given (no overwrite at any step).
+        bdir = tmp_path / "backups"
+        names: list[str] = []
+        for i in range(5):
+            b = create_backup(md_file, backup_dir=bdir, date_str="2026-05-01")
+            names.append(b.name)
+            b.write_text(f"content-{i}", encoding="utf-8")
+        assert len(set(names)) == 5
+        for i, name in enumerate(names):
+            assert (bdir / name).read_text(encoding="utf-8") == f"content-{i}"
+
+    def test_text_edit_write_is_atomic_no_temp_leftovers(
+        self, md_file: Path, tmp_path: Path
+    ):
+        # P1-035: the edit write goes through temp file + os.replace, so the
+        # document is fully updated and no `.tmp` files remain.
+        result = apply_safe_edit(
+            md_file,
+            {"operation": "replace", "find": "Draft", "replace": "Final"},
+            backup_dir=tmp_path / "backups",
+        )
+        assert result.status == "applied"
+        assert result.verification_status == "verified"
+        assert "Final status" in md_file.read_text(encoding="utf-8")
+        leftovers = [p.name for p in tmp_path.rglob("*") if p.name.endswith(".tmp")]
+        assert leftovers == []
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

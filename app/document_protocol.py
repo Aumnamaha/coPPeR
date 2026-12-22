@@ -27,6 +27,7 @@ import hashlib
 import os
 import shutil
 import stat
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import date
@@ -490,15 +491,45 @@ def _inspect_pdf(p: Path, report: DocumentReport) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _atomic_sibling_tmp(dest: Path) -> Path:
+    """Create a unique temp file next to ``dest`` and return its path."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    return Path(tmp_name)
+
+
+def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Atomically write text (P1-035): same-directory temp file + fsync + ``os.replace``.
+
+    Readers see either the old content or the complete new content — never a
+    truncated intermediate state. Newline translation matches ``Path.write_text``
+    (``newline=None``).
+    """
+    tmp = _atomic_sibling_tmp(path)
+    try:
+        with open(tmp, "w", encoding=encoding) as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def create_backup(
     path: str | Path,
     backup_dir: str | Path | None = None,
     date_str: str | None = None,
 ) -> Path:
-    """Create ``filename_backup_YYYY-MM-DD.ext`` via ``shutil.copy2``.
+    """Create ``filename_backup_YYYY-MM-DD.ext`` with exclusive file creation.
 
-    Never overwrites an existing backup silently: if a same-day backup exists,
-    a numeric suffix ``_1``, ``_2``, ... is appended before the extension.
+    Never overwrites an existing backup (P1-036): the candidate name is
+    claimed with ``open(..., "xb")`` inside a retry loop, so a same-day
+    collision moves to a numeric suffix ``_1``, ``_2``, ... before the
+    extension without any check-then-copy TOCTOU window.
     """
     src = validate_workspace_path(path, label="document path")
     if not src.exists():
@@ -513,11 +544,17 @@ def create_backup(
 
     candidate = dest_dir / f"{src.stem}_backup_{day}{src.suffix}"
     counter = 1
-    while candidate.exists():
-        candidate = dest_dir / f"{src.stem}_backup_{day}_{counter}{src.suffix}"
-        counter += 1
-    shutil.copy2(src, candidate)
-    return candidate
+    while True:
+        try:
+            with open(src, "rb") as fsrc, open(candidate, "xb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+                fdst.flush()
+                os.fsync(fdst.fileno())
+            shutil.copystat(src, candidate)
+            return candidate
+        except FileExistsError:
+            candidate = dest_dir / f"{src.stem}_backup_{day}_{counter}{src.suffix}"
+            counter += 1
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +632,14 @@ def _apply_docx_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, list[
                         total += _replace_in_paragraph(para, find, replace)
         if total == 0:
             raise ValueError("find_text_not_found")
-        doc.save(str(path))
+        # P1-035: save into a same-directory temp file, then replace atomically.
+        tmp = _atomic_sibling_tmp(path)
+        try:
+            doc.save(str(tmp))
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return True, [
             f"replaced {total} occurrence(s) of {find!r} with {replace!r} (styles preserved)"
         ]
@@ -614,7 +658,14 @@ def _apply_docx_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, list[
                 run.text = ""
         else:
             para.add_run(text)
-        doc.save(str(path))
+        # P1-035: save into a same-directory temp file, then replace atomically.
+        tmp = _atomic_sibling_tmp(path)
+        try:
+            doc.save(str(tmp))
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return True, [f"paragraph {index} set to {text!r} (style preserved)"]
 
     raise ValueError(f"unsupported docx operation: {operation!r}")
@@ -656,7 +707,14 @@ def _apply_xlsx_edit(
             "without allow_formula_overwrite=True (Rule 3)"
         )
     cell.value = value
-    wb.save(str(path))
+    # P1-035: save into a same-directory temp file, then replace atomically.
+    tmp = _atomic_sibling_tmp(path)
+    try:
+        wb.save(str(tmp))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return True, [f"set {sheet_name or ws.title}!{cell_ref} = {value!r}"]
 
 
@@ -724,7 +782,16 @@ def _mirror_file(path: Path, mirror_dir: str | Path) -> tuple[Path, bool]:
     dest_dir = validate_workspace_path(mirror_dir, label="mirror_dir")
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / path.name
-    shutil.copy2(path, dest)
+    # P1-035: copy into a temp file inside the mirror directory, then replace
+    # atomically so a crash mid-copy never leaves a half-written mirror.
+    tmp = _atomic_sibling_tmp(dest)
+    try:
+        shutil.copyfile(path, tmp)
+        shutil.copystat(path, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest, _sha256(path) == _sha256(dest)
 
 
@@ -880,7 +947,8 @@ def apply_safe_edit(
         if report.doc_type in ("markdown", "text", "csv"):
             content = p.read_text(encoding="utf-8", errors="replace")
             new_content, changes = _apply_text_edit(content, edit_spec)
-            p.write_text(new_content, encoding="utf-8")
+            # P1-035: atomic write (same-dir temp + fsync + os.replace).
+            _atomic_write_text(p, new_content)
         elif report.doc_type == "docx":
             _, changes = _apply_docx_edit(p, edit_spec)
         elif report.doc_type == "xlsx":

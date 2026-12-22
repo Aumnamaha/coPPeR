@@ -45,8 +45,7 @@ impl AppState {
         let db_path = data_dir.join("copper.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("cannot open SQLite at {}: {e}", db_path.display()))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .map_err(|e| e.to_string())?;
+        apply_sqlite_pragmas(&conn)?;
         model_registry::init_model_tables(&conn)
             .map_err(|e| format!("cannot init model tables: {e}"))?;
         rag_protocol::init_rag_tables(&conn).map_err(|e| format!("cannot init RAG tables: {e}"))?;
@@ -66,6 +65,22 @@ impl AppState {
             session_token,
         })
     }
+}
+
+/// Applies connection-level SQLite pragmas. Must be called on a fresh
+/// connection outside of any transaction (Wave 2 / P1-019):
+/// - `journal_mode=WAL` + `foreign_keys=ON` for concurrent readers;
+/// - `busy_timeout=5000` so concurrent writers wait briefly instead of
+///   failing immediately with `SQLITE_BUSY`;
+/// - `synchronous=NORMAL` for WAL-mode durability without per-commit fsyncs.
+pub fn apply_sqlite_pragmas(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000_i64)
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn local_app_data_dir() -> Result<PathBuf, String> {
@@ -281,4 +296,36 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running coPPeR Desktop");
+}
+
+/* ------------------------------------------------------------------ */
+/* Unit tests                                                          */
+/* ------------------------------------------------------------------ */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_pragmas_applied_on_connection_init() {
+        // P1-019: busy_timeout and synchronous must be set on every opened
+        // connection, outside any transaction.
+        let conn = Connection::open_in_memory().unwrap();
+        apply_sqlite_pragmas(&conn).unwrap();
+
+        let busy_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+
+        let synchronous: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1); // NORMAL
+
+        let foreign_keys: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+    }
 }

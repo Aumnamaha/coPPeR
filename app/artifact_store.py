@@ -8,7 +8,9 @@ All files are stored under a configurable base directory (default: workspace_not
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,33 @@ def _artifact_path(base_dir: Path, slug: str) -> Path:
     return _contained_path(base_dir, f"{slug}.md")
 
 
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str | None = None,
+) -> None:
+    """Atomically write text (P1-035): same-directory temp file + fsync + ``os.replace``.
+
+    Readers see either the old content or the complete new content — never a
+    truncated intermediate state.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # ArtifactStore — CRUD + parsers/serializers
 # ---------------------------------------------------------------------------
@@ -79,9 +108,10 @@ class ArtifactStore:
             return None
 
     def _write_meta(self, slug: str, title: str, artifact_type: str = "note") -> None:
-        """Write JSON metadata sidecar."""
+        """Write JSON metadata sidecar atomically (P1-035)."""
         meta_path = self._meta_path(slug)
-        meta_path.write_text(
+        _atomic_write_text(
+            meta_path,
             json.dumps({"title": title, "type": artifact_type}, ensure_ascii=False),
             encoding="utf-8",
         )
@@ -150,13 +180,16 @@ class ArtifactStore:
         md_path = _artifact_path(self.base_dir, slug)
         meta_path = self._meta_path(slug)
 
-        # Write content
-        md_path.write_text(content, encoding="utf-8", newline="\n")
-        # Write metadata
+        # Write content atomically (P1-035): same-dir temp + fsync + os.replace.
+        _atomic_write_text(md_path, content, encoding="utf-8", newline="\n")
+        # Write metadata atomically
         if artifact_type not in ARTIFACT_TYPES:
             artifact_type = "note"
-        with meta_path.open("w", encoding="utf-8") as f:
-            json.dump({"title": title, "type": artifact_type}, f)
+        _atomic_write_text(
+            meta_path,
+            json.dumps({"title": title, "type": artifact_type}),
+            encoding="utf-8",
+        )
 
         return {"slug": slug, "title": title, "type": artifact_type}
 

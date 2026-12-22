@@ -399,25 +399,32 @@ pub fn register_model(conn: &Connection, model: &NewModelRecord) -> SqlResult<()
 
 /// Sets `active_model_id` in `app_settings` and flips the `is_active` flag.
 /// Persisted across restarts; unit-tested for round-trip durability.
+///
+/// P1-019: the whole switch (deactivate previous + activate target + persist
+/// setting) runs inside one transaction, so a mid-switch failure can never
+/// leave zero or multiple `is_active = 1` rows behind.
 pub fn set_active_model_row(conn: &Connection, model_id: &str) -> SqlResult<()> {
-    let exists: i64 = conn.query_row(
+    let tx = conn.unchecked_transaction()?;
+    let exists: i64 = tx.query_row(
         "SELECT COUNT(*) FROM installed_models WHERE id = ?1",
         params![model_id],
         |row| row.get(0),
     )?;
     if exists == 0 {
+        // Dropping `tx` without committing rolls back any partial writes.
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    conn.execute("UPDATE installed_models SET is_active = 0", [])?;
-    conn.execute(
+    tx.execute("UPDATE installed_models SET is_active = 0", [])?;
+    tx.execute(
         "UPDATE installed_models SET is_active = 1 WHERE id = ?1",
         params![model_id],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO app_settings (key, value) VALUES ('active_model_id', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![model_id],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1294,6 +1301,51 @@ mod tests {
     fn set_active_model_rejects_unknown_id() {
         let conn = test_conn();
         assert!(set_active_model_row(&conn, "ghost").is_err());
+    }
+
+    #[test]
+    fn set_active_model_row_rolls_back_on_unknown_id() {
+        // P1-019: a failed switch must leave the previous active model and
+        // app_settings untouched (transaction rollback, no partial writes).
+        let conn = test_conn();
+        register_model(&conn, &sample_record(COPPER_BASE_MODEL_ID, true)).unwrap();
+        register_model(&conn, &sample_record("user-model", false)).unwrap();
+        set_active_model_row(&conn, "user-model").unwrap();
+
+        assert!(set_active_model_row(&conn, "ghost-model").is_err());
+
+        assert_eq!(get_active_model_id(&conn).as_deref(), Some("user-model"));
+        let active: Vec<String> = conn
+            .prepare("SELECT id FROM installed_models WHERE is_active = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(active, vec!["user-model".to_string()]);
+    }
+
+    #[test]
+    fn set_active_model_row_switch_leaves_exactly_one_active() {
+        let conn = test_conn();
+        register_model(&conn, &sample_record(COPPER_BASE_MODEL_ID, true)).unwrap();
+        register_model(&conn, &sample_record("user-model", false)).unwrap();
+
+        set_active_model_row(&conn, "user-model").unwrap();
+        set_active_model_row(&conn, COPPER_BASE_MODEL_ID).unwrap();
+
+        let active_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM installed_models WHERE is_active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_count, 1);
+        assert_eq!(
+            get_active_model_id(&conn).as_deref(),
+            Some(COPPER_BASE_MODEL_ID)
+        );
     }
 
     #[test]

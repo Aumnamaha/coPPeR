@@ -517,3 +517,29 @@ class TestWorkspaceUIArtifactAssets:
     def test_notes_list_container_exists(self):
         """HTML has the notes list container."""
         assert 'id="notes-list"' in self._html
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 / P1-035 — atomic artifact writes
+# ---------------------------------------------------------------------------
+
+
+class TestAtomicArtifactWritesWave2:
+    def test_save_note_leaves_no_temp_files(self, tmp_path: Path):
+        """save_note writes via temp file + os.replace: no `.tmp` leftovers."""
+        store = ArtifactStore(base_dir=tmp_path / "notes")
+        store.save_note("Atomic Note", content="body text")
+        leftovers = [
+            p.name for p in (tmp_path / "notes").iterdir() if ".tmp" in p.name
+        ]
+        assert leftovers == []
+
+    def test_overwrite_replaces_content_completely(self, tmp_path: Path):
+        """Re-saving a slug swaps content atomically — never a mix/truncation."""
+        store = ArtifactStore(base_dir=tmp_path / "notes")
+        result = store.save_note("Versioned", content="version-1")
+        long_content = "x" * 5000
+        store.save_note("Versioned", content=long_content)
+        note = store.get_note(result["slug"])
+        assert note is not None
+        assert note["content"] == long_content
