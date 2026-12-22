@@ -817,6 +817,28 @@ class TestWave2Phase2CGuards:
         assert result.status == "refused_magic_byte_mismatch"
         assert p.read_bytes().startswith(b"%PDF-")
 
+    def test_magic_mismatch_renamed_dwg_and_rvt(self, tmp_path):
+        # P2-004: renamed DWG (AC10xx) and RVT (OLE/CFB) files claiming to be
+        # markdown are refused, never edited.
+        cases = [
+            ("renamed-dwg.md", b"AC1027 binary dwg payload"),
+            (
+                "renamed-rvt.md",
+                b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"revit payload",
+            ),
+        ]
+        for name, payload in cases:
+            p = tmp_path / name
+            p.write_bytes(payload)
+            report = inspect_document(p)
+            assert report.editable is False, name
+            assert report.refusal_reason == "magic_byte_mismatch", name
+            result = apply_safe_edit(
+                p, {"operation": "replace", "find": "binary", "replace": "X"}
+            )
+            assert result.status == "refused_magic_byte_mismatch", name
+            assert p.read_bytes() == payload, name
+
     def test_nul_bytes_in_text_file_flagged(self, tmp_path):
         # P2-004: NUL bytes expose binary content disguised as text.
         p = tmp_path / "notes.txt"

@@ -410,7 +410,22 @@ class ArtifactStore:
             doc.add_paragraph(line)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        doc.save(str(out_path))
+        # P1-036: write into a same-directory temp file, flush + fsync it, then
+        # swap atomically so failed exports never leave a partial DOCX or temp.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp"
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with open(tmp_path, "wb") as f:
+                doc.save(f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return {
             "success": True,
             "path": str(out_path),

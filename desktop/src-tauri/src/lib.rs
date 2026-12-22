@@ -329,4 +329,95 @@ mod tests {
             .unwrap();
         assert_eq!(foreign_keys, 1);
     }
+
+    #[test]
+    fn invoke_cmd_names_match_generate_handler() {
+        // Wave 2E: every IPC command name used by the desktop front end must
+        // be registered in tauri::generate_handler!, including the local
+        // runtime installer and base-model auto-setup commands.
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::Path;
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let desktop_src = manifest_dir.join("..").join("src");
+        let lib_rs = fs::read_to_string(manifest_dir.join("src").join("lib.rs")).unwrap();
+
+        let start = lib_rs.find("generate_handler![").unwrap();
+        let rest = &lib_rs[start + "generate_handler![".len()..];
+        let end = rest.find(']').unwrap();
+        let handlers: BTreeSet<String> = rest[..end]
+            .lines()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .filter_map(|line| {
+                let entry = line.trim_end_matches(',').trim();
+                if entry.is_empty() {
+                    None
+                } else {
+                    Some(
+                        entry
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(entry)
+                            .trim()
+                            .to_string(),
+                    )
+                }
+            })
+            .collect();
+        assert!(
+            !handlers.is_empty(),
+            "no handlers parsed from generate_handler!"
+        );
+
+        fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_source_files(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ts" | "tsx")
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+
+        let invoke_re =
+            regex::Regex::new(r#"invokeCmd\s*(?:<[^>]*>)?\s*\(\s*["']([A-Za-z0-9_]+)["']"#)
+                .unwrap();
+        let case_re = regex::Regex::new(r#"case\s+["']([A-Za-z0-9_]+)["']"#).unwrap();
+        let mut sources = Vec::new();
+        collect_source_files(&desktop_src, &mut sources);
+        let mut command_names: Vec<String> = Vec::new();
+        for path in &sources {
+            let text = fs::read_to_string(path).unwrap();
+            for caps in invoke_re.captures_iter(&text) {
+                command_names.push(caps[1].to_string());
+            }
+        }
+        let client_ts = fs::read_to_string(desktop_src.join("lib").join("tauriClient.ts")).unwrap();
+        for caps in case_re.captures_iter(&client_ts) {
+            command_names.push(caps[1].to_string());
+        }
+
+        for required in ["install_local_inference_runtime", "auto_setup_copper_base"] {
+            assert!(
+                handlers.contains(required),
+                "missing generate_handler! entry: {required}"
+            );
+            assert!(
+                command_names.iter().any(|name| name == required),
+                "missing invokeCmd command name: {required}"
+            );
+        }
+        for name in &command_names {
+            assert!(
+                handlers.contains(name),
+                "invokeCmd command is not registered in generate_handler!: {name}"
+            );
+        }
+    }
 }

@@ -98,6 +98,14 @@ pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// P2-009: hard upper bound (and floor of 1) for RAG search result counts.
 pub const MAX_SEARCH_LIMIT: usize = 100;
 
+/// P2-006: OOXML zip-container limits mirroring the Python protocol guard.
+pub const MAX_ZIP_ENTRIES: usize = 2000;
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_COMPRESSION_RATIO: u64 = 100;
+
+/// P2-004: OLE/CFB compound-file signature (e.g. Revit .rvt).
+const OLE_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
 const RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -602,6 +610,13 @@ pub fn magic_byte_mismatch(file_name: &str, bytes: &[u8]) -> Option<String> {
                 );
             }
         }
+        "rvt" => {
+            if !starts_with(&OLE_SIGNATURE) {
+                return reason(
+                    ".rvt content does not match the OLE/CFB compound-file signature".to_string(),
+                );
+            }
+        }
         "png" => {
             if !starts_with(b"\x89PNG\r\n\x1a\n") {
                 return reason(".png content does not match the PNG signature".to_string());
@@ -621,6 +636,8 @@ pub fn magic_byte_mismatch(file_name: &str, bytes: &[u8]) -> Option<String> {
             if starts_with(b"%PDF-")
                 || starts_with(b"PK\x03\x04")
                 || starts_with(&[0xFF, 0xD8, 0xFF])
+                || starts_with(&OLE_SIGNATURE)
+                || starts_with(b"AC10")
             {
                 return reason(format!(".{ext} text file starts with a binary signature"));
             }
@@ -638,6 +655,56 @@ pub fn structurally_valid(file_name: &str, content: &str) -> bool {
         "json" => serde_json::from_str::<serde_json::Value>(content).is_ok(),
         _ => true,
     }
+}
+
+/// P2-006: reject unsafe OOXML (.docx/.xlsx) zip containers (zip bombs)
+/// before any extraction runs. Returns `Some(reason)` when rejected.
+pub fn archive_security_rejection(file_name: &str, bytes: &[u8]) -> Option<String> {
+    let ext = file_extension(file_name);
+    if ext != "docx" && ext != "xlsx" {
+        return None;
+    }
+    let reader = std::io::Cursor::new(bytes);
+    let mut archive = match zip::ZipArchive::new(reader) {
+        Ok(a) => a,
+        Err(e) => {
+            return Some(format!(
+                ".{ext} archive rejected: not a valid zip container ({e})"
+            ))
+        }
+    };
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Some(format!(
+            ".{ext} archive rejected: {} entries exceeds the {} entry limit",
+            archive.len(),
+            MAX_ZIP_ENTRIES
+        ));
+    }
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = match archive.by_index(i) {
+            Ok(entry) => entry,
+            Err(e) => return Some(format!(".{ext} archive rejected: unreadable entry ({e})")),
+        };
+        if entry.compressed_size() > 0
+            && entry.size()
+                > entry
+                    .compressed_size()
+                    .saturating_mul(MAX_COMPRESSION_RATIO)
+        {
+            return Some(format!(
+                ".{ext} archive rejected: zip-bomb compression ratio in entry {:?}",
+                entry.name()
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_UNCOMPRESSED_BYTES {
+            return Some(format!(
+                ".{ext} archive rejected: uncompressed size exceeds {MAX_UNCOMPRESSED_BYTES} bytes (zip bomb)"
+            ));
+        }
+    }
+    None
 }
 
 pub fn ingest_document(
@@ -667,19 +734,33 @@ pub fn ingest_document(
 
     // P2-004: when the content contradicts the declared extension, keep the
     // file row for auditability but index zero chunks and record the reason.
+    // P2-006: the same applies to unsafe OOXML zip containers (zip bombs).
     let magic_mismatch = magic_byte_mismatch(&safe_name, bytes);
-    let (text, note) = match &magic_mismatch {
+    let archive_rejection = if magic_mismatch.is_none() {
+        archive_security_rejection(&safe_name, bytes)
+    } else {
+        None
+    };
+    let refusal_note = magic_mismatch.clone().or(archive_rejection);
+    let (text, note) = match &refusal_note {
         Some(reason) => (String::new(), reason.clone()),
         None => extract_text(&safe_name, bytes),
     };
-    let chunks = if magic_mismatch.is_some() {
+    let chunks = if refusal_note.is_some() {
         Vec::new()
     } else {
         chunk_text(&text, CHUNK_SIZE, CHUNK_OVERLAP)
     };
-    let rule_status = match (&magic_mismatch, rule_status_for(&safe_name)) {
-        (Some(_), "editable") => "magic_mismatch",
-        _ => rule_status_for(&safe_name),
+    let rule_status = if magic_mismatch.is_some() {
+        if rule_status_for(&safe_name) == "editable" {
+            "magic_mismatch"
+        } else {
+            rule_status_for(&safe_name)
+        }
+    } else if refusal_note.is_some() {
+        "archive_security_rejected"
+    } else {
+        rule_status_for(&safe_name)
     };
 
     let id = format!(
@@ -1242,12 +1323,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::AppState;
 
-#[tauri::command]
-pub fn upload_document(
-    state: State<'_, AppState>,
-    file_name: String,
-    bytes_base64: String,
-) -> Result<UploadedDocument, String> {
+fn decode_upload_base64(bytes_base64: &str) -> Result<Vec<u8>, String> {
     // P1-021: reject oversized payloads before base64-decoding into memory
     // (base64 inflates ~4/3, so the encoded length is a safe pre-check).
     let encoded_limit = MAX_UPLOAD_BYTES / 3 * 4 + 4;
@@ -1260,6 +1336,16 @@ pub fn upload_document(
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err(format!("upload exceeds the {MAX_UPLOAD_BYTES} byte limit"));
     }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn upload_document(
+    state: State<'_, AppState>,
+    file_name: String,
+    bytes_base64: String,
+) -> Result<UploadedDocument, String> {
+    let bytes = decode_upload_base64(&bytes_base64)?;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     ingest_document(&conn, &state.documents_dir, &file_name, &bytes)
 }
@@ -1999,5 +2085,142 @@ mod tests {
         assert!(structurally_valid("x.json", r#"{"a": 1}"#));
         assert!(!structurally_valid("x.json", "{oops"));
         assert!(structurally_valid("x.md", "anything"));
+    }
+
+    fn zip_docx(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            for (name, data) in entries {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn upload_refuses_base64_over_limit() {
+        // P1-021: the encoded payload is size-checked before decoding, so an
+        // oversized string fails with the upload-limit error even when it is
+        // not valid base64 (proving the pre-decode branch was hit).
+        let encoded_limit = MAX_UPLOAD_BYTES / 3 * 4 + 4;
+        let oversized = "!".repeat(encoded_limit + 1);
+        let err = decode_upload_base64(&oversized).unwrap_err();
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+        assert!(
+            !err.contains("base64 decode"),
+            "must reject before decoding: {err}"
+        );
+
+        // P2-006: a zip-bomb OOXML container is rejected before extraction.
+        let payload = vec![b'a'; 2_000_000];
+        let bomb = zip_docx(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", payload.as_slice()),
+        ]);
+        let rejected =
+            archive_security_rejection("bomb.docx", &bomb).expect("zip bomb must be rejected");
+        assert!(rejected.contains("zip-bomb"), "unexpected: {rejected}");
+        let conn = test_conn();
+        let dir = temp_dir("zipbomb");
+        let doc = ingest_document(&conn, &dir, "bomb.docx", &bomb).unwrap();
+        assert_eq!(doc.rule_status, "archive_security_rejected");
+        assert_eq!(doc.chunk_count, 0);
+        assert!(
+            doc.extraction_note.contains("zip-bomb"),
+            "note: {}",
+            doc.extraction_note
+        );
+        assert!(search_chunks(&conn, "aaaa", 10).is_empty());
+    }
+
+    #[test]
+    fn binary_magic_refuses_renamed_dwg_and_rvt() {
+        // P2-004: AC10xx DWG and OLE/CFB RVT binaries renamed to markdown are
+        // refused as binary and never indexed.
+        let dwg = b"AC1027 binary dwg payload";
+        let mut ole = OLE_SIGNATURE.to_vec();
+        ole.extend_from_slice(b"Revit document payload");
+        for (name, bytes) in [
+            ("renamed-dwg.md", &dwg[..]),
+            ("renamed-rvt.md", &ole[..]),
+            ("renamed-rvt.txt", &ole[..]),
+        ] {
+            let err = magic_byte_mismatch(name, bytes).expect("renamed binary must be refused");
+            assert!(err.contains("binary"), "{name}: unexpected reason: {err}");
+            let conn = test_conn();
+            let dir = temp_dir("renamedbin");
+            let doc = ingest_document(&conn, &dir, name, bytes).unwrap();
+            assert_eq!(doc.rule_status, "magic_mismatch", "{name}");
+            assert_eq!(doc.chunk_count, 0, "{name}");
+        }
+        // OLE renamed to .docx is refused too.
+        assert!(magic_byte_mismatch("renamed-rvt.docx", &ole).is_some());
+        // Valid OOXML .docx containers stay unaffected.
+        let docx = zip_docx(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (
+                "word/document.xml",
+                b"<w:document><w:p><w:t>hello docx</w:t></w:p></w:document>",
+            ),
+        ]);
+        assert!(magic_byte_mismatch("real.docx", &docx).is_none());
+        let conn = test_conn();
+        let dir = temp_dir("realdocx");
+        let doc = ingest_document(&conn, &dir, "real.docx", &docx).unwrap();
+        assert_eq!(doc.rule_status, "editable");
+        assert_eq!(doc.chunk_count, 1);
+        // A real RVT signature passes magic sniffing but stays binary-protected.
+        assert!(magic_byte_mismatch("real.rvt", &ole).is_none());
+        assert!(magic_byte_mismatch("fake.rvt", b"not an ole file").is_some());
+    }
+
+    #[test]
+    fn fts5_match_operators_are_literal_terms() {
+        // P2-009: FTS5 operators and punctuation stay quoted literal terms,
+        // and result counts never exceed MAX_SEARCH_LIMIT.
+        assert_eq!(MAX_SEARCH_LIMIT, 100);
+        assert_eq!(
+            build_fts_query("NOT OR NEAR"),
+            "\"NOT\" AND \"OR\" AND \"NEAR\""
+        );
+        assert_eq!(build_fts_query("content:foo"), "\"content\" AND \"foo\"");
+        assert_eq!(
+            build_fts_query("unbalanced \"quote"),
+            "\"unbalanced\" AND \"quote\""
+        );
+
+        let conn = test_conn();
+        let dir = temp_dir("ftsops");
+        ingest_document(
+            &conn,
+            &dir,
+            "ops.md",
+            b"NOT OR NEAR content:foo unbalanced quote literal terms",
+        )
+        .unwrap();
+        for query in ["NOT", "OR", "NEAR", "content:foo", "unbalanced \"quote"] {
+            let hits = search_chunks(&conn, query, 5);
+            assert!(!hits.is_empty(), "query must be a literal term: {query}");
+        }
+
+        let cap_conn = test_conn();
+        let cap_dir = temp_dir("limitcap");
+        for i in 0..105 {
+            ingest_document(
+                &cap_conn,
+                &cap_dir,
+                &format!("cap{i}.md"),
+                format!("# cap {i}\ncapstone token\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        let capped = search_chunks(&cap_conn, "capstone", usize::MAX);
+        assert_eq!(capped.len(), MAX_SEARCH_LIMIT);
     }
 }

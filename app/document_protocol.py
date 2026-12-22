@@ -407,6 +407,9 @@ _BINARY_SIGNATURES: tuple[bytes, ...] = (
     b"PK\x03\x04",
     b"\x89PNG\r\n\x1a\n",
     b"\xff\xd8\xff",
+    # P2-004: OLE/CFB (e.g. .rvt) and AC10xx DWG headers renamed to text.
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+    b"AC10",
 )
 
 
