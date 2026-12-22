@@ -397,7 +397,7 @@ fn write_backup_exclusive(base: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>
 }
 
 pub fn today_date() -> String {
-    // YYYY-MM-DD from the system clock (UTC+local mix is fine for a filename).
+    // YYYY-MM-DD from the system clock in UTC (matches Python create_backup).
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

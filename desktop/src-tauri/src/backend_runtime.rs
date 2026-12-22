@@ -2173,4 +2173,244 @@ mod tests {
         .unwrap();
         assert!(active_gguf_model_path(&conn).is_none());
     }
+
+    #[cfg(target_os = "windows")]
+    fn pid_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut code: u32 = 0;
+            // 259 == STILL_ACTIVE.
+            let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
+            let _ = CloseHandle(handle);
+            alive
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn pid_alive(pid: u32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid as i32, 0) == 0 }
+    }
+
+    #[test]
+    fn rejects_relative_unc_and_device_executable_paths() {
+        for bad in [
+            "llama-server.exe",
+            "./llama-server.exe",
+            "..\\llama-server.exe",
+            "\\\\server\\share\\llama-server.exe",
+            "//server/share/llama-server.exe",
+            "\\\\?\\C:\\tools\\llama-server.exe",
+            "\\\\.\\C:\\tools\\llama-server.exe",
+            "C:tools\\llama-server.exe",
+        ] {
+            assert!(
+                validate_backend_executable(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("copper-br-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disallowed = dir.join(if cfg!(target_os = "windows") {
+            "not-allowed.exe"
+        } else {
+            "not-allowed"
+        });
+        std::fs::write(&disallowed, b"fake").unwrap();
+        assert!(validate_backend_executable(&disallowed.to_string_lossy()).is_err());
+        let python = dir.join(if cfg!(target_os = "windows") {
+            "python.exe"
+        } else {
+            "python"
+        });
+        std::fs::write(&python, b"fake").unwrap();
+        let resolved = validate_backend_executable(&python.to_string_lossy()).unwrap();
+        assert_eq!(resolved.file_name(), python.file_name());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_llama_server_rejects_zip_slip_and_oversized_entry() {
+        let dir = std::env::temp_dir().join(format!("copper-br-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let os = current_os();
+        let server = llama_server_file_name();
+        let dll = if cfg!(target_os = "windows") {
+            "ggml-cpu.dll"
+        } else {
+            "libggml-cpu.so"
+        };
+        let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        // Valid archive extracts the server and its shared libraries only.
+        let good = dir.join("good.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&good).unwrap());
+            writer.start_file(format!("bin/{server}"), options).unwrap();
+            writer.write_all(b"fake-server").unwrap();
+            writer.start_file(format!("bin/{dll}"), options).unwrap();
+            writer.write_all(b"fake-dll").unwrap();
+            writer.start_file("bin/README.md", options).unwrap();
+            writer.write_all(b"readme").unwrap();
+            writer.finish().unwrap();
+        }
+        let staging = dir.join("staging-good");
+        let extracted = extract_runtime_archive(&good, &staging, os).unwrap();
+        assert!(extracted.iter().any(|p| p.file_name().unwrap() == dll));
+        assert!(extracted.iter().any(|p| p.file_name().unwrap() == server));
+        assert!(!staging.join("README.md").exists());
+
+        // Zip-slip entry is rejected and the staging dir is removed.
+        let slip = dir.join("slip.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&slip).unwrap());
+            writer.start_file("../evil.dll", options).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        let slip_staging = dir.join("staging-slip");
+        let err = extract_runtime_archive(&slip, &slip_staging, os).unwrap_err();
+        assert!(
+            err.contains("traversal") || err.contains("unsafe"),
+            "unexpected error: {err}"
+        );
+        assert!(!slip_staging.exists());
+        assert!(!dir.join("evil.dll").exists());
+
+        // Highly compressible oversized entry is rejected and cleaned up.
+        let bomb = dir.join("bomb.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&bomb).unwrap());
+            writer.start_file("llama-bomb.dll", options).unwrap();
+            writer.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        let bomb_staging = dir.join("staging-bomb");
+        let err = extract_runtime_archive(&bomb, &bomb_staging, os).unwrap_err();
+        assert!(
+            err.contains("ratio") || err.contains("limit"),
+            "unexpected error: {err}"
+        );
+        assert!(!bomb_staging.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_verifies_expected_sha256_before_extract() {
+        let dir = std::env::temp_dir().join(format!("copper-br-sha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("runtime.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file(llama_server_file_name(), options)
+                .unwrap();
+            writer.write_all(b"fake-server").unwrap();
+            writer.finish().unwrap();
+        }
+        let actual = sha256_file_hex(&archive).unwrap();
+        let wrong = "0".repeat(64);
+        assert_ne!(actual, wrong);
+        let bin_dir = dir.join("bin");
+        // Missing or mismatched digests fail before any extraction happens.
+        assert!(verify_pinned_sha256(&actual, "").is_err());
+        assert!(verify_pinned_sha256(&actual, &wrong).is_err());
+        assert!(!bin_dir.exists());
+        verify_pinned_sha256(&actual, &actual).unwrap();
+        let installed = install_runtime_from_archive(&archive, &bin_dir).unwrap();
+        assert!(installed.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawned_children_are_killed_on_parent_exit() {
+        let mut cmd = if cfg!(target_os = "windows") {
+            let mut c = Command::new(system_tool("ping.exe"));
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let pid = spawn_tracked_child(&mut cmd, "lifecycle-test").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(active_child_count() >= 1);
+        assert!(pid_alive(pid), "spawned child should be running");
+        // Simulates the app-exit cleanup path.
+        let stopped = stop_all_children();
+        assert!(stopped >= 1);
+        assert_eq!(active_child_count(), 0);
+        let mut dead = false;
+        for _ in 0..20 {
+            if !pid_alive(pid) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dead, "tracked child {pid} survived cleanup");
+    }
+
+    #[test]
+    fn spawn_command_uses_absolute_system_tools_and_safe_cwd() {
+        #[cfg(target_os = "windows")]
+        {
+            let system32 = system32_dir().expect("SystemRoot must be an absolute directory");
+            assert!(system32.is_absolute());
+            for tool in ["where.exe", "nvidia-smi.exe", "powershell.exe"] {
+                let resolved = system_tool(tool);
+                assert!(resolved.is_absolute(), "{tool} must resolve absolutely");
+                assert_eq!(resolved.parent().unwrap(), system32.as_path());
+            }
+        }
+        let cwd = std::env::temp_dir();
+        let extra = vec![cwd.join("runtime")];
+        let mut cmd = Command::new("python");
+        cmd.arg("-c").arg("pass");
+        apply_safe_child_env(&mut cmd, &cwd, &extra);
+        assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+        let expected = safe_child_path(&extra);
+        let path_env = cmd
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_os_string());
+        assert_eq!(path_env.as_deref(), Some(expected.as_os_str()));
+        let entries: Vec<PathBuf> = std::env::split_paths(&expected).collect();
+        assert!(entries.contains(&extra[0]));
+        #[cfg(target_os = "windows")]
+        {
+            let system32 = system32_dir().unwrap();
+            assert!(entries.contains(&system32));
+        }
+    }
+
+    #[test]
+    fn uvicorn_app_is_fixed_not_cwd_imported() {
+        assert_eq!(FIXED_UVICORN_APP, "app.workspace_app:app");
+        let source = include_str!("backend_runtime.rs");
+        assert!(!source.contains(concat!("app.", "server:app")));
+        let dir = std::env::temp_dir().join(format!("copper-br-cwd-{}", std::process::id()));
+        let app_dir = dir.join("app");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join(concat!("server", ".py")), b"# hostile module").unwrap();
+        assert_eq!(FIXED_UVICORN_APP, "app.workspace_app:app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -850,6 +850,20 @@ pub fn official_digest_allowed(sha256: &str) -> bool {
     })
 }
 
+/// Fails closed unless `sha256` matches the frozen official allowlist.
+pub fn require_official_digest(sha256: &str) -> Result<(), String> {
+    if official_digest_allowed(sha256) {
+        return Ok(());
+    }
+    if OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.is_empty() {
+        return Err(
+            "no official coPPeR base-model SHA-256 digest is frozen in this release; refusing to register unverified weights"
+                .to_string(),
+        );
+    }
+    Err("SHA-256 is not in the official coPPeR base-model allowlist".to_string())
+}
+
 /// Allows only HTTPS model URLs on an explicit host allowlist, with no
 /// embedded credentials.
 pub fn validate_model_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> Result<(), String> {
@@ -2040,5 +2054,98 @@ mod tests {
         assert!(validate_model_url(&evil, ALLOWED_MODEL_HOSTS).is_err());
         let creds = reqwest::Url::parse("https://user:pass@github.com/x.gguf").unwrap();
         assert!(validate_model_url(&creds, ALLOWED_MODEL_HOSTS).is_err());
+    }
+
+    #[test]
+    fn safetensors_header_length_overflow_and_cap_rejected() {
+        // u64::MAX header length must not overflow the bounds arithmetic.
+        let overflow = temp_file("st-overflow", "copper-overflow.safetensors");
+        fs::write(&overflow, u64::MAX.to_le_bytes()).unwrap();
+        let err = validate_checkpoint_file(&overflow).unwrap_err();
+        assert!(err.contains("header"), "unexpected error: {err}");
+
+        // Header length above the 100 MB cap is rejected.
+        let capped = temp_file("st-capped", "copper-capped.safetensors");
+        fs::write(&capped, (MAX_SAFETENSORS_HEADER_BYTES + 1).to_le_bytes()).unwrap();
+        let err = validate_checkpoint_file(&capped).unwrap_err();
+        assert!(err.contains("larger than"), "unexpected error: {err}");
+
+        // A header length past the end of the file is rejected.
+        let past_eof = temp_file("st-past-eof", "copper-past-eof.safetensors");
+        let mut bytes = 1024u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"short");
+        fs::write(&past_eof, bytes).unwrap();
+        let err = validate_checkpoint_file(&past_eof).unwrap_err();
+        assert!(err.contains("header"), "unexpected error: {err}");
+
+        let _ = fs::remove_file(&overflow);
+        let _ = fs::remove_file(&capped);
+        let _ = fs::remove_file(&past_eof);
+    }
+
+    #[test]
+    fn compulsory_gate_rejects_pt_and_requires_expected_sha() {
+        // Legacy .pt/.pth checkpoints are rejected by the compulsory gate.
+        let pt = temp_file("gate-pt", "copper-1b.pt");
+        fs::write(&pt, b"PK\x03\x04fake-zip-body").unwrap();
+        assert!(validate_model_file(&pt).is_err());
+        assert!(!is_copper_model_file(&pt));
+        assert!(sanitize_model_filename("copper-1b.pt").is_err());
+        let _ = fs::remove_file(&pt);
+
+        // Without a frozen expected digest, the gate fails closed.
+        assert!(OFFICIAL_BASE_MODEL_SHA256_ALLOWLIST.is_empty());
+        assert!(!official_digest_allowed(&"a".repeat(64)));
+        assert!(require_official_digest(&"a".repeat(64)).is_err());
+        assert!(require_official_digest("").is_err());
+        assert!(require_official_digest("not-a-hex-digest").is_err());
+    }
+
+    #[test]
+    fn model_download_url_allowlist_and_filename_sanitization() {
+        let allowed = reqwest::Url::parse(
+            "https://huggingface.co/org/model/resolve/main/copper-1b-q8_0.gguf",
+        )
+        .unwrap();
+        assert!(validate_model_url(&allowed, ALLOWED_MODEL_HOSTS).is_ok());
+        for bad_url in [
+            "http://github.com/x.gguf",
+            "https://evil.example/x.gguf",
+            "https://user:pass@github.com/x.gguf",
+            "file:///C:/models/x.gguf",
+        ] {
+            let parsed = reqwest::Url::parse(bad_url).unwrap();
+            assert!(
+                validate_model_url(&parsed, ALLOWED_MODEL_HOSTS).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+
+        assert_eq!(
+            sanitize_model_filename("  copper-1b-q8_0.gguf  ").unwrap(),
+            "copper-1b-q8_0.gguf"
+        );
+        assert_eq!(
+            sanitize_model_filename("copper.safetensors").unwrap(),
+            "copper.safetensors"
+        );
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.gguf",
+            "sub/dir.gguf",
+            "sub\\dir.gguf",
+            "C:\\evil.gguf",
+            ".hidden.gguf",
+            "evil.exe",
+            "evil.pt",
+            "copper\0.gguf",
+        ] {
+            assert!(
+                sanitize_model_filename(bad_name).is_err(),
+                "expected rejection for {bad_name:?}"
+            );
+        }
     }
 }

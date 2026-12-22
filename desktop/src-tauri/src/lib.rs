@@ -557,4 +557,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn single_instance_lock_prevents_second_launch() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            "Local\\copper-test-single-instance-{}-{nanos}",
+            std::process::id()
+        );
+        let first = acquire_single_instance_lock(&name).expect("first lock must succeed");
+        let second = acquire_single_instance_lock(&name);
+        let err = match second {
+            Err(err) => err,
+            Ok(_) => panic!("second lock must be rejected"),
+        };
+        assert!(err.contains("already running"));
+        drop(first);
+        let third = acquire_single_instance_lock(&name).expect("lock must release on drop");
+        drop(third);
+    }
 }

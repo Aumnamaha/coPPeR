@@ -614,4 +614,72 @@ mod tests {
         assert_eq!(report.required_mb, 8_000);
         assert_eq!(env.lms_calls.borrow().len(), 1);
     }
+
+    #[test]
+    fn nvidia_smi_timeout_and_multi_gpu_parsing() {
+        // Every GPU row is summed instead of using only GPU 0.
+        let parsed = parse_nvidia_smi_output("12227, 2227, 10000\n24576, 576, 24000\n").unwrap();
+        assert_eq!(parsed.total_mb, 36_803);
+        assert_eq!(parsed.used_mb, 2_803);
+        assert_eq!(parsed.free_mb, 34_000);
+        assert!(parse_nvidia_smi_output("").is_none());
+        assert!(parse_nvidia_smi_output("12227, 2227\n").is_none());
+        assert!(parse_nvidia_smi_output("12227, 2227, 10000\nbad\n").is_none());
+
+        // A hung nvidia-smi-like command is killed after the timeout.
+        let mut cmd = if cfg!(target_os = "windows") {
+            let mut c = Command::new(crate::backend_runtime::system_tool("ping.exe"));
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let started = Instant::now();
+        let outcome = output_with_timeout(cmd, Duration::from_millis(200)).unwrap();
+        assert!(outcome.is_none(), "slow command should time out");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn ollama_client_blocks_redirect_and_bounds_body() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let payload = format!("{{\"pad\":\"{}\"}}", "a".repeat(4096));
+            let responses = [
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                ),
+            ];
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                stream.write_all(response.as_bytes()).unwrap();
+                let _ = stream.flush();
+            }
+        });
+
+        let client = ollama_http_client().unwrap();
+        // Redirects are returned to the caller and never followed.
+        let redirect = client.get(format!("http://{addr}/api/ps")).send().unwrap();
+        assert_eq!(redirect.status().as_u16(), 302);
+        assert_eq!(redirect.url().path(), "/api/ps");
+
+        // Oversized bodies are rejected by the capped reader.
+        let big = client.get(format!("http://{addr}/api/ps")).send().unwrap();
+        assert!(big.status().is_success());
+        assert!(read_json_body_capped(big, 64).is_none());
+        server.join().unwrap();
+    }
 }
