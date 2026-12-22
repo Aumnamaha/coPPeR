@@ -1119,6 +1119,23 @@ async def api_apply(req: dict[str, str], request: Request) -> dict[str, Any]:
 
 _artifact_store = None
 
+# P1-021: hard byte cap for free-form artifact content payloads, enforced
+# before the content is persisted or exported so a hostile client cannot
+# exhaust disk/memory with a single request.
+_MAX_ARTIFACT_CONTENT_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
+def _enforce_artifact_content_cap(content: Any, field: str = "content") -> str:
+    """Validate and size-cap an artifact content payload (P1-021)."""
+    if not isinstance(content, str):
+        raise HTTPException(status_code=400, detail=f"'{field}' must be a string")
+    if len(content.encode("utf-8")) > _MAX_ARTIFACT_CONTENT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"'{field}' exceeds the {_MAX_ARTIFACT_CONTENT_BYTES} byte limit",
+        )
+    return content
+
 
 def _get_artifact_store() -> Any:
     """Lazy-load the ArtifactStore singleton."""
@@ -1159,7 +1176,7 @@ async def api_get_artifact(slug: str) -> dict[str, Any]:
 async def api_create_artifact(req: dict[str, Any]) -> dict[str, Any]:
     """Create or update an artifact on local disk."""
     title = req.get("title", "Untitled")
-    content = req.get("content", "")
+    content = _enforce_artifact_content_cap(req.get("content", ""))
     artifact_type = req.get("type", "note")
     slug_override = req.get("slug")
 
@@ -1184,7 +1201,7 @@ async def api_delete_artifact(slug: str) -> dict[str, Any]:
 async def api_export_docx(req: dict[str, Any]) -> dict[str, Any]:
     """Export current document/table/checklist to .docx format."""
     title = req.get("title", "Untitled")
-    content = req.get("content", "")
+    content = _enforce_artifact_content_cap(req.get("content", ""))
     out_path = req.get("output_path", "")
 
     if not out_path:

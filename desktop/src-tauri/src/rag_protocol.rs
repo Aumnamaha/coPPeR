@@ -91,9 +91,16 @@ pub const BINARY_EXTENSIONS: &[&str] = &["dwg", "rvt"];
 pub const CHUNK_SIZE: usize = 800;
 pub const CHUNK_OVERLAP: usize = 120;
 
+/// P1-021: strict byte cap for uploaded/ingested documents, enforced before
+/// the payload is decoded, written to disk, or chunked.
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// P2-009: hard upper bound (and floor of 1) for RAG search result counts.
+pub const MAX_SEARCH_LIMIT: usize = 100;
+
 const RESERVED_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 fn is_reserved_component(part: &str) -> bool {
@@ -134,7 +141,7 @@ pub fn validate_path_text(raw: &str) -> Result<(), String> {
             return Err("NTFS alternate data streams are not allowed".to_string());
         }
     }
-    for part in raw.split(|c| c == '/' || c == '\\') {
+    for part in raw.split(['/', '\\']) {
         if part.is_empty() || part == "." {
             continue;
         }
@@ -168,10 +175,7 @@ fn reject_reparse_points(path: &Path) -> Result<(), String> {
                     use std::os::windows::fs::MetadataExt;
                     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
                     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        return Err(format!(
-                            "reparse point not allowed: {}",
-                            current.display()
-                        ));
+                        return Err(format!("reparse point not allowed: {}", current.display()));
                     }
                 }
                 #[cfg(not(windows))]
@@ -356,7 +360,11 @@ fn write_backup_exclusive(base: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>
         };
         // Exclusive claim: fails with `AlreadyExists` when another backup
         // already holds this name, in which case the next suffix is tried.
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(_) => {}
             Err(ref e) if e.kind() == ErrorKind::AlreadyExists => {
                 counter += 1;
@@ -565,12 +573,85 @@ fn extract_xlsx_shared_strings(bytes: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
+/// P2-004: validate magic bytes against the declared extension. Returns
+/// `Some(reason)` when the file content contradicts the declared type (e.g.
+/// a renamed executable claiming to be `.md`), otherwise `None`. Only the
+/// first 8 KiB of `bytes` is inspected.
+pub fn magic_byte_mismatch(file_name: &str, bytes: &[u8]) -> Option<String> {
+    let ext = file_extension(file_name);
+    let head = &bytes[..bytes.len().min(8192)];
+    let starts_with = |sig: &[u8]| head.starts_with(sig);
+    let reason = |msg: String| Some(msg);
+    match ext.as_str() {
+        "pdf" => {
+            if !starts_with(b"%PDF-") {
+                return reason(".pdf content does not match the %PDF- signature".to_string());
+            }
+        }
+        "docx" | "xlsx" => {
+            if !starts_with(b"PK\x03\x04") {
+                return reason(format!(
+                    ".{ext} content is missing the ZIP (PK\\x03\\x04) container signature"
+                ));
+            }
+        }
+        "dwg" => {
+            if !starts_with(b"AC10") {
+                return reason(
+                    ".dwg content does not start with an AC10 version signature".to_string(),
+                );
+            }
+        }
+        "png" => {
+            if !starts_with(b"\x89PNG\r\n\x1a\n") {
+                return reason(".png content does not match the PNG signature".to_string());
+            }
+        }
+        "jpg" | "jpeg" => {
+            if !starts_with(&[0xFF, 0xD8, 0xFF]) {
+                return reason(".jpg content does not match the JPEG signature".to_string());
+            }
+        }
+        "md" | "txt" | "csv" | "json" | "log" => {
+            if head.contains(&0) {
+                return reason(format!(
+                    ".{ext} text file contains NUL bytes (binary content disguised as text)"
+                ));
+            }
+            if starts_with(b"%PDF-")
+                || starts_with(b"PK\x03\x04")
+                || starts_with(&[0xFF, 0xD8, 0xFF])
+            {
+                return reason(format!(".{ext} text file starts with a binary signature"));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// P1-042/P2-017: structural post-write verification — a `.json` target must
+/// parse as valid JSON (not merely contain the replacement substring) before
+/// an edit can be reported as verified.
+pub fn structurally_valid(file_name: &str, content: &str) -> bool {
+    match file_extension(file_name).as_str() {
+        "json" => serde_json::from_str::<serde_json::Value>(content).is_ok(),
+        _ => true,
+    }
+}
+
 pub fn ingest_document(
     conn: &Connection,
     documents_dir: &Path,
     file_name: &str,
     bytes: &[u8],
 ) -> Result<UploadedDocument, String> {
+    // P1-021: reject oversized documents before touching disk or memory.
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "document exceeds the {MAX_UPLOAD_BYTES} byte upload limit"
+        ));
+    }
     let safe_name = sanitize_file_name(file_name)?;
     fs::create_dir_all(documents_dir).map_err(|e| e.to_string())?;
     let root = fs::canonicalize(documents_dir).map_err(|e| e.to_string())?;
@@ -584,8 +665,22 @@ pub fn ingest_document(
         ));
     }
 
-    let (text, note) = extract_text(&safe_name, bytes);
-    let chunks = chunk_text(&text, CHUNK_SIZE, CHUNK_OVERLAP);
+    // P2-004: when the content contradicts the declared extension, keep the
+    // file row for auditability but index zero chunks and record the reason.
+    let magic_mismatch = magic_byte_mismatch(&safe_name, bytes);
+    let (text, note) = match &magic_mismatch {
+        Some(reason) => (String::new(), reason.clone()),
+        None => extract_text(&safe_name, bytes),
+    };
+    let chunks = if magic_mismatch.is_some() {
+        Vec::new()
+    } else {
+        chunk_text(&text, CHUNK_SIZE, CHUNK_OVERLAP)
+    };
+    let rule_status = match (&magic_mismatch, rule_status_for(&safe_name)) {
+        (Some(_), "editable") => "magic_mismatch",
+        _ => rule_status_for(&safe_name),
+    };
 
     let id = format!(
         "doc-{}-{}",
@@ -616,7 +711,7 @@ pub fn ingest_document(
                 file_extension(&safe_name),
                 bytes.len() as i64,
                 stored_path.display().to_string(),
-                rule_status_for(&safe_name),
+                rule_status,
                 chunks.len() as i64,
                 note,
                 now_iso(),
@@ -645,7 +740,7 @@ pub fn ingest_document(
     }
 
     let file_type = file_extension(&safe_name);
-    let rule_status = rule_status_for(&safe_name).to_string();
+    let rule_status = rule_status.to_string();
     Ok(UploadedDocument {
         id,
         file_name: safe_name,
@@ -677,10 +772,7 @@ pub fn sanitize_file_name(file_name: &str) -> Result<String, String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .ok_or_else(|| "empty file name".to_string())?;
-    if name.is_empty()
-        || name.ends_with(' ')
-        || name.ends_with('.')
-        || is_reserved_component(&name)
+    if name.is_empty() || name.ends_with(' ') || name.ends_with('.') || is_reserved_component(&name)
     {
         return Err(format!("unsafe file name: {file_name}"));
     }
@@ -784,6 +876,9 @@ pub fn build_fts_query(query: &str) -> String {
 }
 
 pub fn search_chunks(conn: &Connection, query: &str, limit: usize) -> Vec<RetrievedSnippet> {
+    // P2-009: clamp the result count to 1..=MAX_SEARCH_LIMIT so a buggy or
+    // hostile caller can never request an unbounded FTS scan.
+    let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let match_expr = build_fts_query(query);
     if match_expr == "\"\"" {
         return Vec::new();
@@ -907,10 +1002,12 @@ pub fn apply_edit_local_in_dir(
     atomic_write_file(stored_path, revised.as_bytes())
         .map_err(|e| format!("cannot write document: {e}"))?;
 
-    // Rule 5: verify from disk.
+    // Rule 5: verify from disk — substring match plus structural validation
+    // (P1-042/P2-017: `.json` targets must still parse as valid JSON).
     let verified_content =
         fs::read_to_string(stored_path).map_err(|e| format!("verification read failed: {e}"))?;
-    let verified = verify_applied_edit(&verified_content, old_text, new_text);
+    let verified = verify_applied_edit(&verified_content, old_text, new_text)
+        && structurally_valid(file_name, &verified_content);
     Ok(ApplyOutcome {
         ok: verified,
         file_name: file_name.to_string(),
@@ -1017,9 +1114,8 @@ pub async fn backend_chat(
     let delimited_context = format!(
         "UNTRUSTED_DOCUMENT_CONTEXT_BEGIN\n{context_prompt}\nUNTRUSTED_DOCUMENT_CONTEXT_END"
     );
-    let delimited_instruction = format!(
-        "USER_INSTRUCTION_BEGIN\n{user_prompt}\nUSER_INSTRUCTION_END"
-    );
+    let delimited_instruction =
+        format!("USER_INSTRUCTION_BEGIN\n{user_prompt}\nUSER_INSTRUCTION_END");
     let messages = serde_json::json!([
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": delimited_context},
@@ -1074,7 +1170,7 @@ pub async fn backend_chat(
         &generate_body,
     )
     .await
-        .map_err(|e| format!("no chat endpoint answered on {base}: {e}"))
+    .map_err(|e| format!("no chat endpoint answered on {base}: {e}"))
 }
 
 /// POSTs an OpenAI-compatible chat-completion request and extracts the
@@ -1152,9 +1248,18 @@ pub fn upload_document(
     file_name: String,
     bytes_base64: String,
 ) -> Result<UploadedDocument, String> {
+    // P1-021: reject oversized payloads before base64-decoding into memory
+    // (base64 inflates ~4/3, so the encoded length is a safe pre-check).
+    let encoded_limit = MAX_UPLOAD_BYTES / 3 * 4 + 4;
+    if bytes_base64.len() > encoded_limit {
+        return Err(format!("upload exceeds the {MAX_UPLOAD_BYTES} byte limit"));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(bytes_base64.as_bytes())
         .map_err(|e| format!("base64 decode failed: {e}"))?;
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!("upload exceeds the {MAX_UPLOAD_BYTES} byte limit"));
+    }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     ingest_document(&conn, &state.documents_dir, &file_name, &bytes)
 }
@@ -1807,5 +1912,92 @@ mod tests {
         assert!(search_chunks(&conn, "hello chunks", 5).is_empty());
         assert!(!stored.exists(), "stored file must be removed");
         assert!(delete_document_row(&conn, "doc-ghost").is_err());
+    }
+
+    #[test]
+    fn upload_cap_rejects_oversized_documents() {
+        // P1-021: anything above MAX_UPLOAD_BYTES is refused before disk write.
+        let conn = test_conn();
+        let dir = temp_dir("cap");
+        let oversized = vec![b'a'; MAX_UPLOAD_BYTES + 1];
+        let err = ingest_document(&conn, &dir, "big.md", &oversized).unwrap_err();
+        assert!(err.contains("upload limit"), "unexpected error: {err}");
+        // A normal-size document still ingests.
+        let doc = ingest_document(&conn, &dir, "small.md", b"# small\n").unwrap();
+        assert_eq!(doc.chunk_count, 1);
+    }
+
+    #[test]
+    fn magic_mismatch_blocks_indexing_but_keeps_row() {
+        // P2-004: content contradicting the extension is stored for audit but
+        // never indexed, and the row is flagged `magic_mismatch`.
+        let conn = test_conn();
+        let dir = temp_dir("magic");
+        let doc = ingest_document(&conn, &dir, "evil.md", b"%PDF-1.7 renamed to markdown").unwrap();
+        assert_eq!(doc.rule_status, "magic_mismatch");
+        assert_eq!(doc.chunk_count, 0);
+        assert!(doc.extraction_note.contains("binary"));
+        assert!(search_chunks(&conn, "markdown", 10).is_empty());
+        // Real text still ingests and indexes normally.
+        let ok = ingest_document(&conn, &dir, "good.md", b"# Real notes\n").unwrap();
+        assert_eq!(ok.rule_status, "editable");
+        assert_eq!(ok.chunk_count, 1);
+    }
+
+    #[test]
+    fn magic_byte_mismatch_per_extension() {
+        // P2-004: signature table behaves per extension; unknown types pass.
+        assert!(magic_byte_mismatch("a.dwg", b"AC1027 payload").is_none());
+        assert!(magic_byte_mismatch("a.dwg", b"garbage").is_some());
+        assert!(magic_byte_mismatch("a.png", b"\x89PNG\r\n\x1a\nrest").is_none());
+        assert!(magic_byte_mismatch("a.png", b"nope").is_some());
+        assert!(magic_byte_mismatch("a.txt", b"plain text").is_none());
+        assert!(magic_byte_mismatch("a.txt", b"plain\x00text").is_some());
+        assert!(magic_byte_mismatch("a.xyz", b"anything").is_none());
+    }
+
+    #[test]
+    fn search_limit_is_clamped() {
+        // P2-009: limit 0 clamps up to 1; absurd limits cap at MAX_SEARCH_LIMIT.
+        let conn = test_conn();
+        let dir = temp_dir("clamp");
+        for i in 0..5 {
+            ingest_document(
+                &conn,
+                &dir,
+                &format!("doc{i}.md"),
+                format!("# doc {i}\nsearchable token alpha\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        let clamped = search_chunks(&conn, "alpha", 0);
+        assert_eq!(
+            clamped.len(),
+            1,
+            "limit 0 must clamp to 1, not return nothing"
+        );
+        let capped = search_chunks(&conn, "alpha", usize::MAX);
+        assert_eq!(capped.len(), 5);
+    }
+
+    #[test]
+    fn structured_json_verification_blocks_broken_json() {
+        // P1-042/P2-017: a `.json` target must stay parseable after the edit;
+        // substring-only success is no longer enough.
+        let dir = temp_dir("jsonverify");
+        let good = dir.join("cfg.json");
+        fs::write(&good, br#"{"status": "Draft"}"#).unwrap();
+        let outcome = apply_edit_local_in_dir(&good, "cfg.json", "Draft", "Final", None).unwrap();
+        assert!(outcome.ok && outcome.verified);
+
+        let broken = dir.join("bad.json");
+        fs::write(&broken, br#"{"status": "Draft"}"#).unwrap();
+        let outcome =
+            apply_edit_local_in_dir(&broken, "bad.json", "\"Draft\"", "Final", None).unwrap();
+        assert!(!outcome.verified, "broken JSON must not verify");
+
+        assert!(structurally_valid("x.json", r#"{"a": 1}"#));
+        assert!(!structurally_valid("x.json", "{oops"));
+        assert!(structurally_valid("x.md", "anything"));
     }
 }

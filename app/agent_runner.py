@@ -104,12 +104,19 @@ def _default_extractor(content: str, instruction: str) -> dict[str, Any]:
 
 def _default_table_builder(content: str, instruction: str) -> str:
     """Convert unstructured content into a GFM Markdown table."""
+    try:
+        from .document_protocol import neutralize_formula_prefix
+    except ImportError:  # imported as a top-level module
+        from document_protocol import neutralize_formula_prefix  # type: ignore[no-redef]
     lines = [l.strip() for l in content.splitlines() if l.strip()]
     headers = ["#", "Content"]
     rows = []
     for i, line in enumerate(lines[:20], start=1):
         suffix = "..." if len(line) > 80 else ""
-        rows.append(f"| {i} | {line[:80]}{suffix} |")
+        # P2-008: neutralize formula trigger prefixes in untrusted document
+        # lines so table cells copied into spreadsheets cannot inject formulas.
+        cell = neutralize_formula_prefix(line[:80])
+        rows.append(f"| {i} | {cell}{suffix} |")
     table_lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(["---"] * len(headers)) + " |",

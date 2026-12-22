@@ -789,6 +789,186 @@ class TestProtocolAPIEndpoints:
 # ---------------------------------------------------------------------------
 
 
+class TestWave2Phase2CGuards:
+    """Wave 2 / Phase 2C: P1-021, P2-004, P2-006, P2-007, P2-008, P1-042."""
+
+    def test_inspect_and_apply_reject_oversized_document(self, tmp_path, monkeypatch):
+        # P1-021: the byte cap is enforced before any whole-file read/write.
+        import document_protocol as dp
+
+        p = tmp_path / "big.md"
+        p.write_text("x" * 5000, encoding="utf-8")
+        monkeypatch.setattr(dp, "MAX_DOCUMENT_BYTES", 1000)
+        report = dp.inspect_document(p)
+        assert report.editable is False
+        assert report.refusal_reason == "file_too_large"
+        result = dp.apply_safe_edit(p, {"operation": "replace", "find": "x", "replace": "y"})
+        assert result.status == "refused_file_too_large"
+        assert p.read_text(encoding="utf-8").startswith("xxxx")  # untouched
+
+    def test_magic_mismatch_renamed_binary(self, tmp_path):
+        # P2-004: a renamed PDF claiming to be .md is refused, never edited.
+        p = tmp_path / "evil.md"
+        p.write_bytes(b"%PDF-1.7 fake pdf renamed to md")
+        report = inspect_document(p)
+        assert report.editable is False
+        assert report.refusal_reason == "magic_byte_mismatch"
+        result = apply_safe_edit(p, {"operation": "replace", "find": "PDF", "replace": "X"})
+        assert result.status == "refused_magic_byte_mismatch"
+        assert p.read_bytes().startswith(b"%PDF-")
+
+    def test_nul_bytes_in_text_file_flagged(self, tmp_path):
+        # P2-004: NUL bytes expose binary content disguised as text.
+        p = tmp_path / "notes.txt"
+        p.write_bytes(b"hello\x00world")
+        report = inspect_document(p)
+        assert report.refusal_reason == "magic_byte_mismatch"
+
+    def test_real_text_and_dwg_pass_magic_check(self, md_file: Path, dwg_file: Path):
+        # P2-004: genuine text and a valid AC10 CAD signature are not flagged.
+        report = inspect_document(md_file)
+        assert report.refusal_reason is None
+        dwg = inspect_document(dwg_file)
+        assert dwg.refusal_reason == "binary_or_cad_format"  # magic OK, type refused
+
+    def _write_fake_docx(self, path: Path, entries: dict, compress=False) -> Path:
+        import zipfile
+
+        mode = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+        with zipfile.ZipFile(path, "w", mode) as zf:
+            for name, data in entries.items():
+                zf.writestr(name, data)
+        return path
+
+    def test_archive_guard_rejects_xxe(self, tmp_path):
+        # P2-006: XML entity declarations (XXE) inside a .docx are rejected.
+        p = self._write_fake_docx(
+            tmp_path / "xxe.docx",
+            {
+                "[Content_Types].xml": "<Types/>",
+                "word/document.xml": '<!DOCTYPE w [<!ENTITY e "boom">]><w:document/>',
+            },
+        )
+        report = inspect_document(p)
+        assert report.editable is False
+        assert report.refusal_reason == "archive_security_rejected"
+        result = apply_safe_edit(p, {"operation": "replace_text", "find": "a", "replace": "b"})
+        assert result.status == "refused_archive_security_rejected"
+
+    def test_archive_guard_rejects_missing_body_part(self, tmp_path):
+        # P2-006: a container without word/document.xml is not a real .docx.
+        p = self._write_fake_docx(tmp_path / "broken.docx", {"[Content_Types].xml": "<Types/>"})
+        report = inspect_document(p)
+        assert report.refusal_reason == "archive_security_rejected"
+
+    def test_archive_guard_rejects_zip_bomb_ratio(self, tmp_path):
+        # P2-006: extreme compression ratios (zip bombs) are refused.
+        p = self._write_fake_docx(
+            tmp_path / "bomb.docx",
+            {"[Content_Types].xml": "<Types/>", "word/document.xml": "a" * 2_000_000},
+            compress=True,
+        )
+        report = inspect_document(p)
+        assert report.refusal_reason == "archive_security_rejected"
+        assert any("zip-bomb" in note for note in report.notes)
+
+    def test_formula_injection_refused_xlsx(self, xlsx_file: Path, tmp_path):
+        # P2-007: formula-trigger payloads are refused before any write.
+        result = apply_safe_edit(
+            xlsx_file,
+            {"operation": "set_cell", "cell": "C1", "value": "=CMD('calc')"},
+            backup_dir=tmp_path / "backups",
+        )
+        assert result.status == "refused_formula_injection"
+        # Dangerous external function without a '=' trigger is also refused.
+        result = apply_safe_edit(
+            xlsx_file,
+            {"operation": "set_cell", "cell": "C2", "value": 'HYPERLINK("http://evil")'},
+            backup_dir=tmp_path / "backups",
+        )
+        assert result.status == "refused_formula_injection"
+        import openpyxl
+
+        wb = openpyxl.load_workbook(str(xlsx_file))
+        # C1 keeps its original header value; C2 was never written.
+        assert wb.active["C1"].value == "label"
+        assert wb.active["C2"].value is None
+
+    def test_formula_injection_operator_override(self, xlsx_file: Path, tmp_path):
+        # P2-007: an explicit operator override still allows the write.
+        result = apply_safe_edit(
+            xlsx_file,
+            {"operation": "set_cell", "cell": "C1", "value": "=1+1"},
+            backup_dir=tmp_path / "backups",
+            allow_formula_overwrite=True,
+        )
+        assert result.status == "applied"
+
+    def test_csv_replace_neutralizes_formula(self, tmp_path):
+        # P2-008: CSV replacement values get an apostrophe prefix.
+        p = tmp_path / "data.csv"
+        p.write_text("name,value\nalpha,2\n", encoding="utf-8")
+        result = apply_safe_edit(
+            p,
+            {"operation": "replace", "find": "2", "replace": "=SUM(A1)"},
+            backup_dir=tmp_path / "backups",
+        )
+        assert result.status == "applied"
+        assert "'=SUM(A1)" in p.read_text(encoding="utf-8")
+
+    def test_neutralize_formula_prefix_unit(self):
+        from document_protocol import neutralize_formula_prefix
+
+        assert neutralize_formula_prefix("=1+1") == "'=1+1"
+        assert neutralize_formula_prefix("+cmd") == "'+cmd"
+        assert neutralize_formula_prefix("-cmd") == "'-cmd"
+        assert neutralize_formula_prefix("@cmd") == "'@cmd"
+        assert neutralize_formula_prefix("\tcmd") == "'\tcmd"
+        assert neutralize_formula_prefix("\rcmd") == "'\rcmd"
+        assert neutralize_formula_prefix("safe") == "safe"
+        assert neutralize_formula_prefix("'=1") == "'=1"  # idempotent
+        assert neutralize_formula_prefix("") == ""
+
+    def test_table_builder_neutralizes_formula_cells(self):
+        # P2-008: agent table-builder output cannot carry formula triggers.
+        from agent_runner import _default_table_builder
+
+        out = _default_table_builder("=CMD('calc')\n+1\nsafe line", "build")
+        assert "| 1 | '=CMD('" in out
+        assert "| 2 | '+1 |" in out
+        assert "| 3 | safe line |" in out
+
+    def test_json_verification_requires_parseable(self, tmp_path):
+        # P1-042: .json verification requires the file to parse as valid JSON;
+        # a substring match inside broken JSON must never report verified.
+        from document_protocol import _verify_text_edit
+
+        p = tmp_path / "cfg.json"
+        p.write_text('{"status": "Final"}', encoding="utf-8")
+        ok, detail = _verify_text_edit(
+            p, {"operation": "replace", "find": "Draft", "replace": "Final"}
+        )
+        assert ok is True
+        # Broken JSON that still contains the replacement must not verify.
+        p.write_text('{"status": FinalBroken', encoding="utf-8")
+        ok, detail = _verify_text_edit(
+            p, {"operation": "replace", "find": "Draft", "replace": "FinalBroken"}
+        )
+        assert ok is False
+        assert detail == "json_parse_failed"
+
+    def test_artifact_content_cap_returns_413(self, monkeypatch):
+        # P1-021: oversized artifact payloads are rejected with HTTP 413.
+        from app import inference_server
+
+        monkeypatch.setattr(inference_server, "_MAX_ARTIFACT_CONTENT_BYTES", 100)
+        client = make_test_client(fastapi_app)
+        resp = client.post("/api/artifacts", json={"title": "t", "content": "x" * 200})
+        assert resp.status_code == 413
+        resp = client.post("/api/artifacts", json={"title": "t", "content": 123})
+        assert resp.status_code == 400
+
+
 class TestAtomicWritesWave2:
     def test_existing_backup_never_overwritten(self, md_file: Path, tmp_path: Path):
         # P1-036: an existing same-day backup must survive; the new backup

@@ -506,7 +506,7 @@ fn spawn_in_kill_on_close_job(cmd: &mut Command) -> Result<std::process::Child, 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
-    let process = HANDLE(child.as_raw_handle() as *mut std::ffi::c_void);
+    let process = HANDLE(child.as_raw_handle());
     if let Err(err) = unsafe { AssignProcessToJobObject(job, process) } {
         let _ = child.kill();
         let _ = child.wait();

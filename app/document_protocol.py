@@ -24,6 +24,7 @@ reads, edits, and verifies real files on disk only.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -277,6 +278,39 @@ OTHER_BINARY_EXTENSIONS = {
 # Suffixes searched when refusing direct .pdf body edits (Rule 3).
 PDF_SOURCE_SUFFIXES = (".docx", ".xlsx")
 
+# P1-021: strict byte cap for document uploads/ingestion. Enforced before any
+# whole-file read, so an oversized document never lands in memory.
+MAX_DOCUMENT_BYTES = 64 * 1024 * 1024  # 64 MiB
+
+# P2-006: zip-bomb / XXE limits for OOXML (.docx/.xlsx) zip containers.
+MAX_ZIP_ENTRIES = 2000
+MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB total decompressed
+MAX_COMPRESSION_RATIO = 100  # per-entry uncompressed:compressed ceiling
+_XML_SCAN_BYTES = 64 * 1024  # per XML part scanned for entity declarations
+
+# P2-007 / P2-008: spreadsheet formula-injection triggers (OWASP CSV injection).
+FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_DANGEROUS_FORMULA_FUNCTIONS = (
+    "WEBSERVICE",
+    "HYPERLINK",
+    "FILTERXML",
+    "IMPORTXML",
+    "IMPORTDATA",
+    "CMD",
+    "SHELL",
+    "EXEC",
+    "DDE",
+)
+
+
+class FormulaInjectionError(ValueError):
+    """Raised when a cell write would introduce a spreadsheet formula (P2-007).
+
+    A ``ValueError`` subclass so generic handlers keep working, but caught
+    first in :func:`apply_safe_edit` to report the distinct
+    ``refused_formula_injection`` status.
+    """
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -308,7 +342,7 @@ class DocumentReport:
 class EditResult:
     """Structured outcome of one ``apply_safe_edit`` invocation."""
 
-    status: str  # applied|refused_binary|refused_pdf_source_required|refused_formula_overwrite|error
+    status: str  # applied|refused_binary|refused_pdf_source_required|refused_formula_overwrite|refused_formula_injection|refused_file_too_large|refused_magic_byte_mismatch|refused_archive_security_rejected|error
     path: str
     backup_path: str | None
     changes: list[str]
@@ -355,6 +389,156 @@ def _classify(ext: str) -> tuple[str, bool, str | None]:
 
 
 # ---------------------------------------------------------------------------
+# P2-004 — Magic-byte sniffing vs declared extension
+# ---------------------------------------------------------------------------
+
+_MAGIC_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF-",),
+    ".docx": (b"PK\x03\x04",),
+    ".xlsx": (b"PK\x03\x04",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".dwg": (b"AC10",),
+}
+_BINARY_SIGNATURES: tuple[bytes, ...] = (
+    b"%PDF-",
+    b"PK\x03\x04",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+)
+
+
+def magic_byte_mismatch(ext: str, head: bytes) -> str | None:
+    """Validate magic bytes against a declared extension (P2-004).
+
+    Returns a human-readable reason when the file's leading bytes contradict
+    the declared type (e.g. a renamed executable claiming to be ``.md``),
+    otherwise ``None``. ``head`` should be the first ~8 KB of the file.
+    """
+    signatures = _MAGIC_SIGNATURES.get(ext)
+    if signatures is not None:
+        if not any(head.startswith(sig) for sig in signatures):
+            return (
+                f"{ext} content does not match the expected magic bytes "
+                "for its declared extension"
+            )
+        return None
+    if ext in TEXT_EXTENSIONS:
+        if b"\x00" in head:
+            return f"{ext} text file contains NUL bytes (binary content disguised as text)"
+        for sig in _BINARY_SIGNATURES:
+            if head.startswith(sig):
+                return f"{ext} text file starts with binary signature {sig!r}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# P2-006 — OOXML zip-container safety (zip bombs, encryption, XXE)
+# ---------------------------------------------------------------------------
+
+
+def _check_office_archive(p: Path, kind: str) -> None:
+    """Reject unsafe .docx/.xlsx zip containers before any parser sees them.
+
+    Bounds entry count, total decompressed size and per-entry compression
+    ratio against zip bombs; refuses encrypted or nested-archive members and
+    XML entity declarations (XXE). Raises ``ValueError`` with the reason.
+    """
+    import zipfile
+
+    required = "[Content_Types].xml"
+    body_part = "word/document.xml" if kind == "docx" else "xl/workbook.xml"
+    try:
+        zf = zipfile.ZipFile(p)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(
+            f"{kind} archive rejected: not a valid zip container ({exc})"
+        ) from exc
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError(
+                f"{kind} archive rejected: {len(infos)} entries exceeds "
+                f"the {MAX_ZIP_ENTRIES} entry limit"
+            )
+        names: set[str] = set()
+        total_uncompressed = 0
+        for info in infos:
+            names.add(info.filename)
+            if info.flag_bits & 0x1:
+                raise ValueError(
+                    f"{kind} archive rejected: encrypted entry {info.filename!r}"
+                )
+            if info.filename.lower().endswith((".zip", ".7z", ".rar", ".tar", ".gz")):
+                raise ValueError(
+                    f"{kind} archive rejected: nested archive member {info.filename!r}"
+                )
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    f"{kind} archive rejected: uncompressed size exceeds "
+                    f"{MAX_UNCOMPRESSED_BYTES} bytes (zip bomb)"
+                )
+            if (
+                info.compress_size > 0
+                and info.file_size > info.compress_size * MAX_COMPRESSION_RATIO
+            ):
+                raise ValueError(
+                    f"{kind} archive rejected: zip-bomb compression ratio in "
+                    f"entry {info.filename!r}"
+                )
+        if required not in names:
+            raise ValueError(f"{kind} archive rejected: missing required part {required}")
+        if body_part not in names:
+            raise ValueError(f"{kind} archive rejected: missing required part {body_part}")
+        # XXE: scan the head of every XML/rels part for entity declarations.
+        for info in infos:
+            lower = info.filename.lower()
+            if not (lower.endswith(".xml") or lower.endswith(".rels")):
+                continue
+            try:
+                with zf.open(info) as fh:
+                    head = fh.read(_XML_SCAN_BYTES)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(
+                    f"{kind} archive rejected: unreadable XML part {info.filename!r}"
+                ) from exc
+            if b"<!ENTITY" in head:
+                raise ValueError(
+                    f"{kind} archive rejected: XML entity declaration (XXE) "
+                    f"in {info.filename!r}"
+                )
+
+
+# ---------------------------------------------------------------------------
+# P2-008 — CSV / spreadsheet formula-injection neutralization
+# ---------------------------------------------------------------------------
+
+
+def neutralize_formula_prefix(value: str) -> str:
+    """Neutralize a spreadsheet formula trigger prefix (P2-008, OWASP).
+
+    When a cell value starts with ``=``, ``+``, ``-``, ``@``, tab or CR, a
+    leading apostrophe is prepended so consumers treat it as a literal text
+    string instead of executing it as a formula. Values already prefixed with
+    an apostrophe are returned unchanged (idempotent).
+    """
+    if not value or value.startswith("'"):
+        return value
+    if value.startswith(FORMULA_TRIGGER_PREFIXES):
+        return "'" + value
+    return value
+
+
+def _dangerous_formula_function(value: str) -> bool:
+    """True when ``value`` embeds a dangerous external DDE/web function call."""
+    upper = value.upper()
+    return any(f"{name}(" in upper for name in _DANGEROUS_FORMULA_FUNCTIONS)
+
+
+# ---------------------------------------------------------------------------
 # Rule 1 — Read Before Editing
 # ---------------------------------------------------------------------------
 
@@ -379,13 +563,46 @@ def inspect_document(path: str | Path) -> DocumentReport:
         report.notes.append("file does not exist")
         return report
 
+    # P1-021: enforce the byte cap BEFORE reading the whole file into memory.
+    if report.size_bytes > MAX_DOCUMENT_BYTES:
+        report.editable = False
+        report.refusal_reason = "file_too_large"
+        report.notes.append(
+            f"file is {report.size_bytes} bytes, exceeding the "
+            f"{MAX_DOCUMENT_BYTES} byte document limit"
+        )
+        return report
+
+    # P2-004: validate magic bytes against the declared extension before parsing.
+    try:
+        head = p.read_bytes()[:8192]
+    except OSError as exc:
+        report.notes.append(f"magic-byte probe failed: {type(exc).__name__}: {exc}")
+        head = b""
+    mismatch = magic_byte_mismatch(ext, head)
+    if mismatch is not None:
+        report.editable = False
+        report.refusal_reason = "magic_byte_mismatch"
+        report.notes.append(mismatch)
+        return report
+
     try:
         if doc_type in ("markdown", "text", "csv"):
             _inspect_text(p, doc_type, report)
-        elif doc_type == "docx":
-            _inspect_docx(p, report)
-        elif doc_type == "xlsx":
-            _inspect_xlsx(p, report)
+        elif doc_type in ("docx", "xlsx"):
+            # P2-006: reject unsafe zip containers (zip bombs, encryption, XXE)
+            # before python-docx / openpyxl ever open them.
+            try:
+                _check_office_archive(p, doc_type)
+            except ValueError as exc:
+                report.editable = False
+                report.refusal_reason = "archive_security_rejected"
+                report.notes.append(str(exc))
+                return report
+            if doc_type == "docx":
+                _inspect_docx(p, report)
+            else:
+                _inspect_xlsx(p, report)
         elif doc_type == "pdf":
             _inspect_pdf(p, report)
         else:
@@ -706,6 +923,16 @@ def _apply_xlsx_edit(
             f"cell {cell_ref} holds formula {current!r}; refusing overwrite "
             "without allow_formula_overwrite=True (Rule 3)"
         )
+    # P2-007: refuse writes that would introduce a formula/injection payload.
+    if not allow_formula_overwrite and isinstance(value, str) and (
+        value.startswith(FORMULA_TRIGGER_PREFIXES) or _dangerous_formula_function(value)
+    ):
+        raise FormulaInjectionError(
+            f"value for cell {cell_ref} starts with a formula trigger or "
+            "contains a dangerous external function; refusing a potential "
+            "formula-injection write (P2-007). Pass "
+            "allow_formula_overwrite=True to override."
+        )
     cell.value = value
     # P1-035: save into a same-directory temp file, then replace atomically.
     tmp = _atomic_sibling_tmp(path)
@@ -724,8 +951,17 @@ def _apply_xlsx_edit(
 
 
 def _verify_text_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, str]:
-    """Re-read a text file and confirm the requested change is present."""
+    """Re-read a text file and confirm the requested change is present.
+
+    P1-042: ``.json`` targets must additionally parse as valid JSON, so a
+    structurally broken document can never report ``verified``.
+    """
     content = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() == ".json":
+        try:
+            json.loads(content)
+        except ValueError:
+            return False, "json_parse_failed"
     operation = edit_spec.get("operation")
     if operation == "replace":
         replace = str(edit_spec.get("replace", ""))
@@ -743,6 +979,7 @@ def _verify_docx_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, str]
     operation = edit_spec.get("operation")
     if operation == "replace_text":
         replace = str(edit_spec.get("replace", ""))
+        find = str(edit_spec.get("find", ""))
         found = any(replace in para.text for para in doc.paragraphs)
         if not found:
             found = any(
@@ -751,7 +988,20 @@ def _verify_docx_edit(path: Path, edit_spec: dict[str, Any]) -> tuple[bool, str]
                 for row in table.rows
                 for cell in row.cells
             )
-        return found, "replace_text"
+        if not found:
+            return False, "replace_text"
+        # P1-042: exact-edit assertion — the replaced text must be gone unless
+        # it is also contained in the replacement string.
+        if find and find not in replace:
+            leftover = any(find in para.text for para in doc.paragraphs) or any(
+                find in cell.text
+                for table in doc.tables
+                for row in table.rows
+                for cell in row.cells
+            )
+            if leftover:
+                return False, "replace_text_leftover"
+        return True, "replace_text"
     if operation == "set_paragraph":
         index = edit_spec.get("index")
         text = str(edit_spec.get("text", ""))
@@ -911,6 +1161,20 @@ def apply_safe_edit(
     if "operation" not in edit_spec:
         return _result("error", "edit_spec missing 'operation' key")
 
+    # P1-021 / P2-004 / P2-006: refuse oversized documents and files whose
+    # content contradicts their declared type or safe container structure,
+    # BEFORE any backup or write happens.
+    if report.refusal_reason in (
+        "file_too_large",
+        "magic_byte_mismatch",
+        "archive_security_rejected",
+    ):
+        detail = "; ".join(report.notes) or report.refusal_reason
+        return _result(
+            f"refused_{report.refusal_reason}",
+            f"{p.name} rejected before any write: {detail}",
+        )
+
     # Rule 3: xlsx formula guard — refuse BEFORE touching the file.
     if report.doc_type == "xlsx" and edit_spec.get("operation") == "set_cell":
         cell_ref = edit_spec.get("cell")
@@ -934,6 +1198,23 @@ def apply_safe_edit(
                 "overwrite with a hardcoded value (Rule 3). Pass "
                 "allow_formula_overwrite=True to override.",
             )
+        # P2-007: refuse formula-injection payloads BEFORE touching the file.
+        new_value = edit_spec.get("value")
+        if (
+            not allow_formula_overwrite
+            and isinstance(new_value, str)
+            and (
+                new_value.startswith(FORMULA_TRIGGER_PREFIXES)
+                or _dangerous_formula_function(new_value)
+            )
+        ):
+            return _result(
+                "refused_formula_injection",
+                f"value for cell {cell_ref} starts with a formula trigger or "
+                "contains a dangerous external function; refusing a potential "
+                "formula-injection write (P2-007). Pass "
+                "allow_formula_overwrite=True to override.",
+            )
 
     # Rule 2: backup before ANY write.
     try:
@@ -946,6 +1227,15 @@ def apply_safe_edit(
     try:
         if report.doc_type in ("markdown", "text", "csv"):
             content = p.read_text(encoding="utf-8", errors="replace")
+            if report.doc_type == "csv" and edit_spec.get("operation") == "replace":
+                # P2-008: neutralize formula trigger prefixes in the replacement
+                # so exported CSV cells cannot execute as spreadsheet formulas.
+                replace_val = edit_spec.get("replace")
+                if isinstance(replace_val, str):
+                    edit_spec = {
+                        **edit_spec,
+                        "replace": neutralize_formula_prefix(replace_val),
+                    }
             new_content, changes = _apply_text_edit(content, edit_spec)
             # P1-035: atomic write (same-dir temp + fsync + os.replace).
             _atomic_write_text(p, new_content)
@@ -958,6 +1248,10 @@ def apply_safe_edit(
         else:  # pragma: no cover — refused above
             backup_path.unlink(missing_ok=True)
             return _result("error", f"unsupported editable type {report.doc_type}")
+    except FormulaInjectionError as exc:
+        # P2-007: distinct refusal status (backup already removed below only
+        # when nothing was written; here keep the backup for safety).
+        return _result("refused_formula_injection", str(exc), backup_path=backup_str)
     except PermissionError as exc:
         return _result("refused_formula_overwrite", str(exc), backup_path=backup_str)
     except ValueError as exc:
