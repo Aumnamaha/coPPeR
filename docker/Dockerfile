@@ -33,5 +33,10 @@ RUN pip install --no-cache-dir         fastapi \
 # Expose inference server port (bound to 127.0.0.1 in docker-compose)
 EXPOSE 8088
 
+# Run as a non-root user
+RUN useradd --create-home --shell /bin/sh copper \
+    && chown -R copper:copper /app
+USER copper
+
 # Default: run the FastAPI inference server
 CMD ["python", "-m", "app.inference_server"]

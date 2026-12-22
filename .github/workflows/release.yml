@@ -6,13 +6,19 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
+# NOTE: This workflow publishes installers. Runtime/model SHA-256 values in
+# backend_runtime.rs (llama.cpp b7000) and model_registry.rs (base-model
+# allowlist) are still empty placeholders, so those downloads fail closed
+# until official digests are pinned. Do not invent digests.
 jobs:
   build-desktop:
+    permissions:
+      contents: write
     name: Build ${{ matrix.label }}
     strategy:
       fail-fast: false
@@ -33,6 +39,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
