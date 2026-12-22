@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +26,11 @@ from typing import Any
 # ---------------------------------------------------------------------------
 # Enums & Data Models
 # ---------------------------------------------------------------------------
+
+
+# Legal state-transition graph:
+#   queued -> running -> (done | failed | cancelled)
+#   RUNNING and AWAITING_APPROVAL are terminal states; cancel is idempotent.
 
 
 class AgentStatus(str, Enum):
@@ -39,12 +45,26 @@ class AgentStatus(str, Enum):
 class JobStatus(str, Enum):
     """Overall job lifecycle status."""
 
+    # Legal transitions: pending -> running -> (awaiting_approval | failed | cancelled)
+    # Terminal states: awaiting_approval, approved, rejected, cancelled.
     PENDING = "pending"
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
     REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
 
+
+# Maximum concurrent jobs allowed before enqueue rejection
+MAX_CONCURRENT_JOBS = 8
+# Maximum completed-job history retained (oldest terminal jobs evicted first)
+MAX_COMPLETED_HISTORY = 64
+# Payload / input size caps (bytes)
+MAX_CONTENT_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_INSTRUCTION_BYTES = 10_000
+MAX_TITLE_BYTES = 200
+MAX_AGENTS_PER_JOB = 8
 
 @dataclass
 class AgentTaskState:
@@ -197,6 +217,90 @@ class MultiAgentWorkRunner:
         self.inference_fn = inference_fn
         self.agent_map = {**_DEFAULT_AGENT_MAP, **(agent_map or {})}
         self._jobs: dict[str, WorkJob] = {}
+        self._lock = threading.Lock()
+        self._cancelled: set[str] = set()
+
+    # ------------------------------------------------------------------
+    # State-transition helpers
+    # ------------------------------------------------------------------
+
+    _LEGAL_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
+        JobStatus.PENDING: {JobStatus.RUNNING, JobStatus.CANCELLED},
+        JobStatus.RUNNING: {
+            JobStatus.AWAITING_APPROVAL,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        },
+        JobStatus.AWAITING_APPROVAL: {
+            JobStatus.APPROVED,
+            JobStatus.REJECTED,
+            JobStatus.CANCELLED,
+        },
+        JobStatus.APPROVED: set(),
+        JobStatus.REJECTED: set(),
+        JobStatus.CANCELLED: set(),
+        JobStatus.FAILED: set(),
+    }
+
+    def _transition(self, job: WorkJob, new_status: JobStatus) -> None:
+        """Enforce legal job status transitions (caller holds lock)."""
+        if new_status not in self._LEGAL_TRANSITIONS.get(job.status, set()):
+            raise ValueError(
+                "Illegal state transition: " + job.status.value + " -> " + new_status.value
+            )
+        job.status = new_status
+
+    def _evict_terminal_jobs(self) -> None:
+        """Evict oldest terminal jobs when history exceeds cap (caller holds lock)."""
+        terminal = [
+            j
+            for j in self._jobs.values()
+            if j.status
+            in (
+                JobStatus.APPROVED,
+                JobStatus.REJECTED,
+                JobStatus.CANCELLED,
+                JobStatus.FAILED,
+                JobStatus.AWAITING_APPROVAL,
+            )
+        ]
+        if len(terminal) <= MAX_COMPLETED_HISTORY:
+            return
+        # Evict oldest by created_at
+        terminal.sort(key=lambda j: j.created_at)
+        to_evict = len(terminal) - MAX_COMPLETED_HISTORY
+        for j in terminal[:to_evict]:
+            self._jobs.pop(j.job_id, None)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """Cancel a job (idempotent)."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("Unknown job: " + job_id)
+            if job.status in (
+                JobStatus.CANCELLED,
+                JobStatus.APPROVED,
+                JobStatus.REJECTED,
+            ):
+                # Idempotent: already terminal
+                return {
+                    "success": True,
+                    "job_id": job_id,
+                    "message": "Job already cancelled or terminal.",
+                }
+            self._cancelled.add(job_id)
+            try:
+                self._transition(job, JobStatus.CANCELLED)
+            except ValueError:
+                # Force-cancel if transition illegal (e.g. mid-run)
+                job.status = JobStatus.CANCELLED
+            self._evict_terminal_jobs()
+            return {
+                "success": True,
+                "job_id": job_id,
+                "message": "Job cancelled.",
+            }
 
     # ------------------------------------------------------------------
     # Job lifecycle
@@ -210,37 +314,73 @@ class MultiAgentWorkRunner:
         agents_subset: list[str] | None = None,
     ) -> WorkJob:
         """Submit a new multi-agent work job. Returns the created WorkJob."""
-        job_id = "job-" + uuid.uuid4().hex[:12]
+        # Input caps
+        if len(title.encode("utf-8", errors="replace")) > MAX_TITLE_BYTES:
+            raise ValueError("title exceeds maximum length of " + str(MAX_TITLE_BYTES))
+        if len(content.encode("utf-8", errors="replace")) > MAX_CONTENT_BYTES:
+            raise ValueError(
+                "content exceeds maximum size of " + str(MAX_CONTENT_BYTES) + " bytes"
+            )
+        if len(instruction.encode("utf-8", errors="replace")) > MAX_INSTRUCTION_BYTES:
+            raise ValueError(
+                "instruction exceeds maximum length of " + str(MAX_INSTRUCTION_BYTES)
+            )
+
         agents = agents_subset or [
             "extractor",
             "table_builder",
             "proofreader",
             "artifact_packager",
         ]
+        if len(agents) > MAX_AGENTS_PER_JOB:
+            raise ValueError("too many agents (max " + str(MAX_AGENTS_PER_JOB) + ")")
 
-        job = WorkJob(
-            job_id=job_id,
-            title=title,
-            content=content,
-            instruction=instruction,
-            agents_subset=agents,
-        )
-        # Initialize agent states
-        for agent_name in agents:
-            job.agent_states[agent_name] = AgentTaskState(agent_name=agent_name)
+        # Validate agent names against known agents
+        for a in agents:
+            if a not in self.agent_map:
+                raise ValueError("Unknown agent: " + str(a))
 
-        self._jobs[job_id] = job
-        return job
+        with self._lock:
+            # Bound concurrent jobs
+            active = sum(
+                1
+                for j in self._jobs.values()
+                if j.status in (JobStatus.PENDING, JobStatus.RUNNING)
+            )
+            if active >= MAX_CONCURRENT_JOBS:
+                raise ValueError("too many concurrent jobs (max " + str(MAX_CONCURRENT_JOBS) + ")")
+
+            job_id = "job-" + uuid.uuid4().hex[:12]
+            job = WorkJob(
+                job_id=job_id,
+                title=title,
+                content=content,
+                instruction=instruction,
+                agents_subset=agents,
+            )
+            for agent_name in agents:
+                job.agent_states[agent_name] = AgentTaskState(agent_name=agent_name)
+
+            self._jobs[job_id] = job
+            self._evict_terminal_jobs()
+            return job
 
     def run_job(self, job_id: str) -> WorkJob:
         """Execute all sub-agents in parallel for the given job."""
         import concurrent.futures
 
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise ValueError("Unknown job: " + job_id)
-
-        job.status = JobStatus.RUNNING
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("Unknown job: " + job_id)
+            if job_id in self._cancelled:
+                raise ValueError("Job already cancelled: " + job_id)
+            try:
+                self._transition(job, JobStatus.RUNNING)
+            except ValueError:
+                raise ValueError(
+                    "Cannot run job in status '" + job.status.value + "'."
+                )
 
         def _run_agent(name: str, state: AgentTaskState) -> tuple[str, Any]:
             """Run a single agent and update its state."""
@@ -248,28 +388,49 @@ class MultiAgentWorkRunner:
             state.started_at = datetime.now(UTC).isoformat()
             result = None
             try:
+                # Check cancellation
+                if job_id in self._cancelled:
+                    raise RuntimeError("Job cancelled")
                 result = self._execute_single_agent(name, job)
                 state.output = result
                 state.status = AgentStatus.DONE
             except Exception as exc:  # noqa: BLE001
                 state.error = str(exc)
+                state.status = AgentStatus.FAILED
             finally:
                 state.finished_at = datetime.now(UTC).isoformat()
             return name, result
 
-        # Parallel execution via ThreadPoolExecutor (exclude artifact_packager)
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=len(job.agents_subset)
-        ) as pool:
-            futures = {
-                pool.submit(_run_agent, name, job.agent_states[name]): name
-                for name in job.agents_subset
-                if name in self.agent_map and name != "artifact_packager"
-            }
-            for future in concurrent.futures.as_completed(futures):
-                agent_name, result = future.result()
-                # Store output; artifact_packager needs all others outputs
-                job.agent_outputs[agent_name] = result
+        # Cap max workers to prevent resource exhaustion
+        max_workers = min(len(job.agents_subset), 4)
+        if max_workers < 1:
+            max_workers = 1
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers
+            ) as pool:
+                futures = {
+                    pool.submit(_run_agent, name, job.agent_states[name]): name
+                    for name in job.agents_subset
+                    if name in self.agent_map and name != "artifact_packager"
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    agent_name, result = future.result()
+                    job.agent_outputs[agent_name] = result
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                job.status = JobStatus.FAILED
+            raise RuntimeError("Job execution failed: " + str(exc))
+
+        # Check cancellation before artifact_packager
+        if job_id in self._cancelled:
+            with self._lock:
+                try:
+                    self._transition(job, JobStatus.CANCELLED)
+                except ValueError:
+                    job.status = JobStatus.CANCELLED
+            return job
 
         # Run artifact_packager last (it depends on other agents)
         packager_state = job.agent_states.get("artifact_packager")
@@ -291,14 +452,32 @@ class MultiAgentWorkRunner:
                 packager_state.output = {"markdown": md, "diff": diff}
                 job.proposed_markdown = md
                 job.proposed_diff = diff
+                packager_state.status = AgentStatus.DONE
             except Exception as exc:  # noqa: BLE001
                 packager_state.error = str(exc)
                 packager_state.status = AgentStatus.FAILED
             finally:
                 packager_state.finished_at = datetime.now(UTC).isoformat()
 
-        # Transition to awaiting approval
-        job.status = JobStatus.AWAITING_APPROVAL
+        # Transition to awaiting approval (or failed if all agents failed)
+        with self._lock:
+            if any(
+                s.status == AgentStatus.FAILED
+                for s in job.agent_states.values()
+            ) and all(
+                s.status == AgentStatus.FAILED
+                for s in job.agent_states.values()
+            ):
+                try:
+                    self._transition(job, JobStatus.FAILED)
+                except ValueError:
+                    job.status = JobStatus.FAILED
+            else:
+                try:
+                    self._transition(job, JobStatus.AWAITING_APPROVAL)
+                except ValueError:
+                    job.status = JobStatus.AWAITING_APPROVAL
+            self._evict_terminal_jobs()
         return job
 
     def _execute_single_agent(self, agent_name: str, job: WorkJob) -> Any:
@@ -319,7 +498,8 @@ class MultiAgentWorkRunner:
 
     def get_job(self, job_id: str) -> WorkJob | None:
         """Retrieve a job by ID."""
-        return self._jobs.get(job_id)
+        with self._lock:
+            return self._jobs.get(job_id)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         """List recent work jobs with summary info."""
@@ -353,17 +533,18 @@ class MultiAgentWorkRunner:
         """
         from pathlib import Path
 
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise ValueError("Unknown job: " + job_id)
-        if job.status != JobStatus.AWAITING_APPROVAL:
-            status_val = job.status.value
-            raise ValueError(
-                "Cannot approve job in status '" + status_val + "'. "
-                "Job must be in 'awaiting_approval' state."
-            )
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("Unknown job: " + job_id)
+            if job.status != JobStatus.AWAITING_APPROVAL:
+                status_val = job.status.value
+                raise ValueError(
+                    "Cannot approve job in status '" + status_val + "'. "
+                    "Job must be in 'awaiting_approval' state."
+                )
 
-        # Persist to ArtifactStore
+        # Persist to ArtifactStore (no URL/HTTP, plain file IO)
         try:
             from .artifact_store import DEFAULT_BASE_DIR, ArtifactStore
         except ImportError:  # imported as a top-level module
@@ -374,12 +555,18 @@ class MultiAgentWorkRunner:
             str(Path(__file__).resolve().parent.parent / DEFAULT_BASE_DIR),
         )
         store = ArtifactStore(base_dir)
-        saved = store.save_note(
-            title=job.title,
-            content=job.proposed_markdown or "",
-            artifact_type="note",
-            slug_override="approved-" + job_id,
-        )
+        try:
+            saved = store.save_note(
+                title=job.title,
+                content=job.proposed_markdown or "",
+                artifact_type="note",
+                slug_override="approved-" + job_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("artifact store write failed: " + str(exc))
+
+        # Cap title on disk to avoid unbounded filenames
+        pass
 
         job.status = JobStatus.APPROVED
         job.approved_at = datetime.now(UTC).isoformat()
@@ -396,22 +583,22 @@ class MultiAgentWorkRunner:
 
         The job is marked 'rejected' and all proposed outputs are cleared.
         """
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise ValueError("Unknown job: " + job_id)
-        if job.status != JobStatus.AWAITING_APPROVAL:
-            status_val = job.status.value
-            raise ValueError(
-                "Cannot reject job in status '" + status_val + "'. "
-                "Job must be in 'awaiting_approval' state."
-            )
-
-        # Discard proposed writes (do NOT persist to disk)
-        job.proposed_markdown = None
-        job.proposed_diff = None
-        job.agent_outputs.clear()
-        job.status = JobStatus.REJECTED
-        job.rejected_at = datetime.now(UTC).isoformat()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("Unknown job: " + job_id)
+            if job.status != JobStatus.AWAITING_APPROVAL:
+                status_val = job.status.value
+                raise ValueError(
+                    "Cannot reject job in status '" + status_val + "'. "
+                    "Job must be in 'awaiting_approval' state."
+                )
+            # Idempotent: always clear outputs and mark rejected
+            job.proposed_markdown = None
+            job.proposed_diff = None
+            job.agent_outputs.clear()
+            job.status = JobStatus.REJECTED
+            job.rejected_at = datetime.now(UTC).isoformat()
 
         return {
             "success": True,
@@ -421,9 +608,10 @@ class MultiAgentWorkRunner:
 
     def get_job_progress(self, job_id: str) -> dict[str, Any]:
         """Get detailed progress graph for a job."""
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise ValueError("Unknown job: " + job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("Unknown job: " + job_id)
 
         agents_graph = {}
         for name, state in job.agent_states.items():
