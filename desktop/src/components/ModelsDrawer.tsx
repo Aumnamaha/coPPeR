@@ -2,7 +2,6 @@
  * Models drawer: pins the compulsory coPPeR base model at the top and lists
  * auto-discovered / user-installed local models with an active-model switcher.
  */
-import { useState } from "react";
 import type { InstalledModel, VramGuardReport } from "../types/copper";
 import CopperLogo from "./CopperLogo";
 
@@ -15,7 +14,6 @@ interface Props {
   onSetActive: (id: string) => void;
   onDelete: (id: string) => void;
   onProbe: () => void;
-  onStoreKey: (id: string, key: string) => void;
   probing: boolean;
 }
 
@@ -88,11 +86,8 @@ export default function ModelsDrawer({
   onSetActive,
   onDelete,
   onProbe,
-  onStoreKey,
   probing,
 }: Props) {
-  const [keyDraft, setKeyDraft] = useState<Record<string, string>>({});
-
   if (!open) return null;
 
   const sorted = [...models].sort((a, b) => {
@@ -188,27 +183,21 @@ export default function ModelsDrawer({
                   </button>
                 )}
                 {model.endpoint && (
-                  <input
-                    type="password"
-                    value={keyDraft[model.id] ?? ""}
-                    onChange={(e) =>
-                      setKeyDraft((d) => ({ ...d, [model.id]: e.target.value }))
-                    }
-                    placeholder="API key (OS Keychain)"
-                    className="w-full rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs placeholder:text-neutral-500 focus:border-copper-500 focus:outline-none"
-                  />
-                )}
-                {model.endpoint && (keyDraft[model.id] ?? "").length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onStoreKey(model.id, keyDraft[model.id] ?? "");
-                      setKeyDraft((d) => ({ ...d, [model.id]: "" }));
-                    }}
-                    className="shrink-0 rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-300 hover:border-copper-500"
-                  >
-                    Save
-                  </button>
+                  <label className="min-w-0 flex-1">
+                    <span className="block text-[10px] text-neutral-500">
+                      Cloud API keys (BYOK) are disabled in this build; custom
+                      endpoints run without credentials.
+                    </span>
+                    <input
+                      type="password"
+                      disabled
+                      readOnly
+                      value=""
+                      placeholder="API key storage disabled"
+                      aria-label="Cloud API key (disabled in this build)"
+                      className="mt-0.5 w-full cursor-not-allowed rounded border border-neutral-800 bg-neutral-800/50 px-2 py-1 text-xs placeholder:text-neutral-600"
+                    />
+                  </label>
                 )}
                 {!model.is_compulsory_base && (
                   <button

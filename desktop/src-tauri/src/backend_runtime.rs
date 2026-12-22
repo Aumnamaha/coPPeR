@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::AppState;
 
@@ -119,6 +119,80 @@ pub fn validated_env_dir(var: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Absolute `%SystemRoot%\System32` directory on Windows, resolved from a
+/// validated `SystemRoot`. Returns `None` on non-Windows platforms.
+pub fn system32_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        validated_env_dir("SystemRoot")
+            .ok()
+            .map(|root| root.join("System32"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Resolves a Windows system tool (`where.exe`, `nvidia-smi.exe`,
+/// `powershell.exe`) inside `%SystemRoot%\System32` so a hostile `PATH`
+/// entry cannot shadow it. Falls back to the bare name when `SystemRoot` is
+/// invalid.
+pub fn system_tool(relative: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = system32_dir() {
+            return dir.join(relative);
+        }
+    }
+    PathBuf::from(relative)
+}
+
+/// Minimal `PATH` for child processes: trusted system directories plus any
+/// explicit extra directories (for runtime DLLs). User-writable `PATH`
+/// entries are intentionally excluded.
+pub fn safe_child_path(extra_dirs: &[PathBuf]) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(root) = validated_env_dir("SystemRoot") {
+            dirs.push(root.join("System32"));
+            dirs.push(root);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+    }
+    dirs.extend(extra_dirs.iter().cloned());
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// Applies a trusted working directory and the minimal `PATH` to a child
+/// command.
+pub fn apply_safe_child_env(cmd: &mut Command, cwd: &Path, extra_path_dirs: &[PathBuf]) {
+    cmd.current_dir(cwd);
+    cmd.env("PATH", safe_child_path(extra_path_dirs));
+}
+
+fn safe_cwd_for(program: &Path) -> PathBuf {
+    program
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn program_extra_path(program: &Path) -> Vec<PathBuf> {
+    program
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default()
+}
+
 /// Per-app data directory: `%APPDATA%\com.aumnamaha.copperdesktop`.
 pub fn app_data_dir() -> Option<PathBuf> {
     validated_env_dir("APPDATA")
@@ -162,9 +236,11 @@ fn llama_server_file_name() -> &'static str {
 /// A path persisted in SQLite `app_settings` (via
 /// `configure_backend_executable`) always wins when it is still valid.
 pub fn detect_llama_server(conn: Option<&Connection>) -> Option<PathBuf> {
-    if let Some(configured) = get_configured_backend_executable(conn) {
-        if is_llama_server_path(&configured) {
-            return Some(configured);
+    if let Some(configured_raw) = get_configured_backend_executable(conn) {
+        if let Ok(configured) = validate_backend_executable(&configured_raw.to_string_lossy()) {
+            if is_llama_server_path(&configured) {
+                return Some(configured);
+            }
         }
     }
     for var in ["APPDATA", "LOCALAPPDATA"] {
@@ -186,14 +262,19 @@ pub fn detect_llama_server(conn: Option<&Connection>) -> Option<PathBuf> {
             }
         }
     }
-    // System PATH lookup (`where.exe` on Windows, `which` elsewhere).
-    let (tool, args): (&str, &[&str]) = if cfg!(target_os = "windows") {
-        ("where.exe", &["llama-server"])
+    // System PATH lookup: `%SystemRoot%\System32\where.exe` on Windows
+    // (absolute path so a hostile PATH entry cannot shadow it), `which`
+    // elsewhere. The inherited PATH is kept here because discovery is the
+    // whole point of this lookup.
+    let mut cmd = if cfg!(target_os = "windows") {
+        Command::new(system_tool("where.exe"))
     } else {
-        ("which", &["llama-server"])
+        Command::new("which")
     };
-    let mut cmd = Command::new(tool);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args(["llama-server"])
+        .current_dir(std::env::temp_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     hide_console(&mut cmd);
     if let Ok(output) = cmd.output() {
         if output.status.success() {
@@ -209,15 +290,75 @@ pub fn detect_llama_server(conn: Option<&Connection>) -> Option<PathBuf> {
     None
 }
 
-/// `true` when the configured executable looks like a `llama-server` binary.
+/// `true` only for a `llama-server` / `llama-server.exe` basename.
 pub fn is_llama_server_path(path: &Path) -> bool {
-    path.file_stem()
-        .map(|s| {
-            s.to_string_lossy()
-                .to_lowercase()
-                .starts_with("llama-server")
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "llama-server" | "llama-server.exe"
+            )
         })
         .unwrap_or(false)
+}
+
+fn executable_name_allowed(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "llama-server" | "llama-server.exe" | "python" | "python.exe"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn reject_redirected_components(path: &Path) -> Result<(), String> {
+    let mut current = Some(path);
+    while let Some(component_path) = current {
+        if !component_path.as_os_str().is_empty() && is_redirected_path(component_path) {
+            return Err(format!(
+                "selected executable must not be a symlink or reparse point: {}",
+                component_path.display()
+            ));
+        }
+        current = component_path.parent();
+    }
+    Ok(())
+}
+
+/// Validates and canonicalizes a user-selected backend executable. Rejects
+/// relative paths, UNC/device prefixes, `..`, symlinks/reparse points,
+/// non-files, and basenames other than `llama-server[.exe]` or
+/// `python[.exe]`.
+pub fn validate_backend_executable(raw: &str) -> Result<PathBuf, String> {
+    let path = validate_absolute_path_syntax(raw)?;
+    reject_redirected_components(&path)?;
+    if !path.is_file() {
+        return Err(format!("selected executable not found: {raw}"));
+    }
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|e| format!("cannot resolve selected executable: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let canonical = {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let rest = rest.strip_prefix(r"UNC\").unwrap_or(rest);
+            PathBuf::from(rest)
+        } else {
+            canonical
+        }
+    };
+    reject_redirected_components(&canonical)?;
+    if !executable_name_allowed(&canonical) {
+        return Err(format!(
+            "unsupported backend executable name (allowed: llama-server.exe, python.exe): {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 /* ------------------------------------------------------------------ */
@@ -279,9 +420,16 @@ fn python_has_backend_deps(python: &Path) -> bool {
     cmd.args(["-c", "import uvicorn, fastapi, torch"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let cwd = safe_cwd_for(python);
+    apply_safe_child_env(&mut cmd, &cwd, &program_extra_path(python));
     hide_console(&mut cmd);
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
+
+/// Fixed uvicorn app module. The backend is always `app.workspace_app:app`
+/// imported from the trusted install directory; it is never selected from
+/// the current working directory or a `filesystem app.server` module.
+pub const FIXED_UVICORN_APP: &str = "app.workspace_app:app";
 
 /// A discovered Python backend: (python executable, repo root, uvicorn app).
 pub struct PythonBackend {
@@ -295,71 +443,50 @@ pub struct PythonBackend {
 /// project venv / shared `finalenv`, then `python` on `PATH` — each
 /// verified to import `uvicorn` + `fastapi` + `torch`.
 pub fn detect_python_backend(conn: Option<&Connection>) -> Option<PythonBackend> {
-    // A user-configured python.exe wins when it imports the backend deps.
-    if let Some(configured) = get_configured_backend_executable(conn) {
-        let name = configured
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if (name == "python" || name == "python3") && python_has_backend_deps(&configured) {
-            let repo = configured
-                .ancestors()
-                .skip(3) // python.exe -> Scripts -> .venv -> build -> repo root
-                .find(|p| is_repo_root(p))
-                .map(|p| p.to_path_buf())
-                .or_else(detect_repo_root)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let uvicorn_app = pick_uvicorn_app(&repo);
-            return Some(PythonBackend {
-                python: configured,
-                repo_root: repo,
-                uvicorn_app,
-            });
+    // A user-configured python.exe wins when it passes validation and
+    // imports the backend deps.
+    if let Some(configured_raw) = get_configured_backend_executable(conn) {
+        if let Ok(configured) = validate_backend_executable(&configured_raw.to_string_lossy()) {
+            let name = configured
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if name == "python" && python_has_backend_deps(&configured) {
+                let repo = configured
+                    .ancestors()
+                    .skip(3) // python.exe -> Scripts -> .venv -> build -> repo root
+                    .find(|p| is_repo_root(p))
+                    .map(|p| p.to_path_buf())
+                    .or_else(detect_repo_root)?;
+                return Some(PythonBackend {
+                    python: configured,
+                    repo_root: repo,
+                    uvicorn_app: FIXED_UVICORN_APP.to_string(),
+                });
+            }
         }
     }
 
-    let repo = detect_repo_root();
-    for python in candidate_pythons(repo.as_deref()) {
+    let repo = detect_repo_root()?;
+    for python in candidate_pythons(Some(&repo)) {
         if python.is_file() && python_has_backend_deps(&python) {
-            let root = repo.clone().unwrap_or_else(|| PathBuf::from("."));
-            let uvicorn_app = pick_uvicorn_app(&root);
             return Some(PythonBackend {
                 python,
-                repo_root: root,
-                uvicorn_app,
+                repo_root: repo.clone(),
+                uvicorn_app: FIXED_UVICORN_APP.to_string(),
             });
         }
     }
 
     // `python` on PATH, only accepted when it can import the backend deps.
-    let mut cmd = Command::new("python");
-    cmd.args(["-c", "import uvicorn, fastapi, torch"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console(&mut cmd);
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            let root = repo.unwrap_or_else(|| PathBuf::from("."));
-            let uvicorn_app = pick_uvicorn_app(&root);
-            return Some(PythonBackend {
-                python: PathBuf::from("python"),
-                repo_root: root,
-                uvicorn_app,
-            });
-        }
+    if python_has_backend_deps(Path::new("python")) {
+        return Some(PythonBackend {
+            python: PathBuf::from("python"),
+            repo_root: repo,
+            uvicorn_app: FIXED_UVICORN_APP.to_string(),
+        });
     }
     None
-}
-
-/// Picks the FastAPI uvicorn app module: the generic public `app.server:app`
-/// when the repository ships `app/server.py`, otherwise the coPPeR
-/// workspace app `app.workspace_app:app`.
-fn pick_uvicorn_app(repo_root: &Path) -> String {
-    if repo_root.join("app").join("server.py").is_file() {
-        "app.server:app".to_string()
-    } else {
-        "app.workspace_app:app".to_string()
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -584,6 +711,8 @@ fn python_has_llama_cpp(python: &Path) -> bool {
     cmd.args(["-c", "import llama_cpp.server"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let cwd = safe_cwd_for(python);
+    apply_safe_child_env(&mut cmd, &cwd, &program_extra_path(python));
     hide_console(&mut cmd);
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
@@ -814,6 +943,8 @@ pub fn spawn_llama_server(
         .arg("99")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let server_dir = safe_cwd_for(llama_server);
+    apply_safe_child_env(&mut cmd, &server_dir, std::slice::from_ref(&server_dir));
     hide_console(&mut cmd);
     let pid = spawn_tracked_child(&mut cmd, "llama-server")?;
     let command = format!(
@@ -861,6 +992,8 @@ pub fn spawn_llama_cpp_server(
         .arg("-1")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let cwd = safe_cwd_for(python);
+    apply_safe_child_env(&mut cmd, &cwd, &program_extra_path(python));
     hide_console(&mut cmd);
     let pid = spawn_tracked_child(&mut cmd, "llama_cpp.server")?;
     let command = format!(
@@ -885,10 +1018,10 @@ pub fn spawn_llama_cpp_server(
     })
 }
 
-/// Spawns the local Python FastAPI backend (`python -m uvicorn <app>
-/// --host 127.0.0.1 --port 8000`) from the repository root. The Document
-/// Protocol app exposes no `/health` route, so readiness means ANY HTTP
-/// answer arriving on :8000.
+/// Spawns the local Python FastAPI backend (`python -m uvicorn
+/// app.workspace_app:app --host 127.0.0.1 --port 8000`) from the trusted
+/// repository root with a safe working directory and minimal PATH. Readiness
+/// requires `:8000/health` to identify as coPPeR (`app == "copper"`).
 pub fn spawn_python_backend(
     backend: &PythonBackend,
     session_token: &str,
@@ -902,9 +1035,13 @@ pub fn spawn_python_backend(
         .arg("127.0.0.1")
         .arg("--port")
         .arg("8000")
-        .current_dir(&backend.repo_root)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    apply_safe_child_env(
+        &mut cmd,
+        &backend.repo_root,
+        &program_extra_path(&backend.python),
+    );
     hide_console(&mut cmd);
     let pid = spawn_tracked_child(&mut cmd, "uvicorn")?;
     let command = format!(
@@ -1648,8 +1785,11 @@ pub fn install_local_inference_runtime_impl(
     };
     // Prefer CUDA assets on Windows when an NVIDIA GPU is present.
     let nvidia_gpu = {
-        use crate::vram_guard::VramEnv as _;
-        crate::vram_guard::SystemVramEnv.query_vram().is_some()
+        use crate::vram_guard::{VramEnv as _, VramProbe};
+        matches!(
+            crate::vram_guard::SystemVramEnv.query_vram(),
+            VramProbe::Reading(_)
+        )
     };
 
     let asset = pinned_runtime_asset(os, arch, nvidia_gpu).ok_or_else(|| {
@@ -1774,35 +1914,39 @@ pub fn install_local_inference_runtime_impl(
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-pub fn install_local_inference_runtime(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<BackendStartReport, String> {
-    install_local_inference_runtime_impl(&app, state.inner())
+pub async fn install_local_inference_runtime(app: AppHandle) -> Result<BackendStartReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        install_local_inference_runtime_impl(&app, state.inner())
+    })
+    .await
+    .map_err(|e| format!("runtime install task failed: {e}"))?
 }
 
-/// Persists a user-selected `llama-server` or `python.exe` path (chosen via
-/// the native file dialog) in SQLite `app_settings` and starts the backend
-/// with it immediately.
+/// Validates a user-selected `llama-server[.exe]` or `python[.exe]` path
+/// (chosen via the native file dialog), persists it in SQLite
+/// `app_settings`, and starts the backend with it immediately. Runs on a
+/// blocking worker thread so the UI event loop is not stalled.
 #[tauri::command]
-pub fn configure_backend_executable(
+pub async fn configure_backend_executable(
     app: AppHandle,
-    state: State<'_, AppState>,
     path: String,
 ) -> Result<BackendStartReport, String> {
-    let candidate = PathBuf::from(&path);
-    if !candidate.is_file() {
-        return Err(format!("selected executable not found: {path}"));
-    }
-    {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        set_configured_backend_executable(&conn, &candidate).map_err(|e| e.to_string())?;
-    }
-    let outcome = start_local_backend_with_state(state.inner());
-    if let Ok(ok) = &outcome {
-        let _ = app.emit("copper://backend-configured", &ok.command);
-    }
-    outcome
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidate = validate_backend_executable(&path)?;
+        let state = app.state::<AppState>();
+        {
+            let conn = state.db.lock().map_err(|e| e.to_string())?;
+            set_configured_backend_executable(&conn, &candidate).map_err(|e| e.to_string())?;
+        }
+        let outcome = start_local_backend_with_state(state.inner());
+        if let Ok(ok) = &outcome {
+            let _ = app.emit("copper://backend-configured", &ok.command);
+        }
+        outcome
+    })
+    .await
+    .map_err(|e| format!("backend configure task failed: {e}"))?
 }
 
 /* ------------------------------------------------------------------ */
@@ -2009,15 +2153,9 @@ mod tests {
     }
 
     #[test]
-    fn uvicorn_app_prefers_generic_server_module() {
-        let dir = std::env::temp_dir().join(format!("copper-br-uv-{}", std::process::id()));
-        let app_dir = dir.join("app");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        // No server.py -> workspace_app.
-        assert_eq!(pick_uvicorn_app(&dir), "app.workspace_app:app");
-        std::fs::write(app_dir.join("server.py"), b"# fake").unwrap();
-        assert_eq!(pick_uvicorn_app(&dir), "app.server:app");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn uvicorn_app_is_fixed() {
+        assert_eq!(FIXED_UVICORN_APP, "app.workspace_app:app");
+        assert!(!FIXED_UVICORN_APP.contains("server"));
     }
 
     #[test]

@@ -18,7 +18,9 @@
 //! TESTING GUARDRAIL: all unit tests run against [`MockVramEnv`] (in-memory,
 //! scripted snapshots) so they never touch LM Studio, Ollama or the real GPU.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -33,12 +35,32 @@ pub const RECLAIM_POLL_INTERVAL_MS: u64 = 1000;
 pub const OLLAMA_PS_URL: &str = "http://127.0.0.1:11434/api/ps";
 pub const OLLAMA_GENERATE_URL: &str = "http://127.0.0.1:11434/api/generate";
 
+/// Maximum wall-clock time to wait for one `nvidia-smi` query.
+pub const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
+/// Timeout for one Ollama HTTP request.
+pub const OLLAMA_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Hard cap for any Ollama response body read into memory.
+pub const MAX_OLLAMA_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// One `nvidia-smi` VRAM reading (all values in MiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct VramSnapshot {
     pub total_mb: u64,
     pub used_mb: u64,
     pub free_mb: u64,
+}
+
+/// Outcome of an `nvidia-smi` VRAM probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VramProbe {
+    /// The driver answered with at least one parseable GPU row. Values are
+    /// summed across every installed GPU.
+    Reading(VramSnapshot),
+    /// No NVIDIA tool/driver is installed: CPU-only fallback is allowed.
+    NoTool,
+    /// The tool exists but timed out, failed, or returned malformed output:
+    /// GPU inference is refused instead of falling back silently.
+    DriverError(String),
 }
 
 /// Structured outcome of the automatic VRAM verification + unload flow.
@@ -61,9 +83,9 @@ pub struct VramGuardReport {
 /// LM Studio CLI, Ollama HTTP, timing) so the guard logic is fully
 /// unit-testable with [`MockVramEnv`] and never touches live models.
 pub trait VramEnv {
-    /// Queries GPU VRAM via `nvidia-smi`. `None` means no NVIDIA GPU /
-    /// `nvidia-smi` is unavailable (CPU-only fallback).
-    fn query_vram(&self) -> Option<VramSnapshot>;
+    /// Queries GPU VRAM via `nvidia-smi`, distinguishing a missing tool
+    /// (CPU-only fallback) from a driver failure.
+    fn query_vram(&self) -> VramProbe;
     /// Executes `lms unload --all`. `Ok(action)` describes what happened;
     /// `Err(reason)` when the `lms` CLI is missing or fails.
     fn unload_lm_studio(&self) -> Result<String, String>;
@@ -93,34 +115,136 @@ impl SystemVramEnv {
     }
 }
 
+/// Parses every `nvidia-smi --format=csv,noheader,nounits` row and sums
+/// memory across all GPUs. Returns `None` when there are no rows or any row
+/// is malformed.
+pub fn parse_nvidia_smi_output(text: &str) -> Option<VramSnapshot> {
+    let mut rows = 0u32;
+    let mut total_mb = 0u64;
+    let mut used_mb = 0u64;
+    let mut free_mb = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(|p| p.trim()).collect();
+        if parts.len() < 3 {
+            return None;
+        }
+        let total: u64 = parts[0].parse().ok()?;
+        let used: u64 = parts[1].parse().ok()?;
+        let free: u64 = parts[2].parse().ok()?;
+        total_mb = total_mb.checked_add(total)?;
+        used_mb = used_mb.checked_add(used)?;
+        free_mb = free_mb.checked_add(free)?;
+        rows += 1;
+    }
+    if rows == 0 {
+        return None;
+    }
+    Some(VramSnapshot {
+        total_mb,
+        used_mb,
+        free_mb,
+    })
+}
+
+/// Runs a command and waits at most `timeout`, killing and reaping it on
+/// expiry. `Ok(None)` means the timeout expired.
+fn output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output().map(Some);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Ollama HTTP client: no redirects (a redirect could point at another
+/// local service), 2 s timeout.
+pub fn ollama_http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(OLLAMA_TIMEOUT)
+        .connect_timeout(OLLAMA_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("ollama client error: {e}"))
+}
+
+/// Reads a response body up to `cap` bytes and parses it as JSON. Returns
+/// `None` when the body is larger than `cap` or is not JSON.
+pub fn read_json_body_capped(
+    resp: reqwest::blocking::Response,
+    cap: usize,
+) -> Option<serde_json::Value> {
+    let mut buf = Vec::new();
+    let mut limited = resp.take((cap as u64) + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 impl VramEnv for SystemVramEnv {
-    fn query_vram(&self) -> Option<VramSnapshot> {
-        let mut cmd = Command::new("nvidia-smi");
+    fn query_vram(&self) -> VramProbe {
+        let program = if cfg!(target_os = "windows") {
+            crate::backend_runtime::system_tool("nvidia-smi.exe")
+        } else {
+            std::path::PathBuf::from("nvidia-smi")
+        };
+        let mut cmd = Command::new(&program);
         cmd.args([
             "--query-gpu=memory.total,memory.used,memory.free",
             "--format=csv,noheader,nounits",
         ]);
+        cmd.current_dir(std::env::temp_dir());
         Self::hide_console(&mut cmd);
-        let output = cmd.output().ok()?;
+        let output = match output_with_timeout(cmd, NVIDIA_SMI_TIMEOUT) {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                return VramProbe::DriverError(format!(
+                    "nvidia-smi did not answer within {} seconds",
+                    NVIDIA_SMI_TIMEOUT.as_secs()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return VramProbe::NoTool,
+            Err(err) => {
+                return VramProbe::DriverError(format!("cannot run nvidia-smi: {err}"));
+            }
+        };
         if !output.status.success() {
-            return None;
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("nvidia-smi exited with {}", output.status)
+            } else {
+                stderr
+            };
+            return VramProbe::DriverError(detail);
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        let line = text.lines().next()?;
-        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
-        if parts.len() < 3 {
-            return None;
+        match parse_nvidia_smi_output(&text) {
+            Some(snapshot) => VramProbe::Reading(snapshot),
+            None => VramProbe::DriverError("nvidia-smi returned no parseable GPU rows".to_string()),
         }
-        Some(VramSnapshot {
-            total_mb: parts[0].parse().ok()?,
-            used_mb: parts[1].parse().ok()?,
-            free_mb: parts[2].parse().ok()?,
-        })
     }
 
     fn unload_lm_studio(&self) -> Result<String, String> {
         let mut cmd = Command::new("lms");
         cmd.args(["unload", "--all"]);
+        cmd.current_dir(std::env::temp_dir());
         Self::hide_console(&mut cmd);
         let output = cmd
             .output()
@@ -136,17 +260,17 @@ impl VramEnv for SystemVramEnv {
     }
 
     fn unload_ollama(&self) -> Vec<String> {
-        let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_millis(2000))
-            .build()
-        else {
+        let Ok(client) = ollama_http_client() else {
             return Vec::new();
         };
         // Probe /api/ps for the models currently loaded in Ollama VRAM.
         let Ok(resp) = client.get(OLLAMA_PS_URL).send() else {
             return Vec::new();
         };
-        let Ok(json) = resp.json::<serde_json::Value>() else {
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Some(json) = read_json_body_capped(resp, MAX_OLLAMA_RESPONSE_BYTES) else {
             return Vec::new();
         };
         let Some(models) = json.get("models").and_then(|m| m.as_array()) else {
@@ -184,18 +308,37 @@ impl VramEnv for SystemVramEnv {
 /// loaded LM Studio / Ollama models when it is insufficient.
 pub fn ensure_vram_for_copper_with_env(env: &dyn VramEnv, required_mb: u64) -> VramGuardReport {
     let mut actions: Vec<String> = Vec::new();
-    let Some(initial) = env.query_vram() else {
-        // CPU-only fallback: no NVIDIA GPU / nvidia-smi available.
-        return VramGuardReport {
-            initial_free_mb: 0,
-            final_free_mb: 0,
-            total_mb: 0,
-            required_mb,
-            unloaded_actions: actions,
-            reclaimed_mb: 0,
-            sufficient: true,
-            message: "No NVIDIA GPU detected (nvidia-smi unavailable); CPU-only fallback — coPPeR will run on system RAM.".to_string(),
-        };
+    let initial = match env.query_vram() {
+        VramProbe::Reading(snapshot) => snapshot,
+        VramProbe::NoTool => {
+            // CPU-only fallback: nvidia-smi is not installed.
+            return VramGuardReport {
+                initial_free_mb: 0,
+                final_free_mb: 0,
+                total_mb: 0,
+                required_mb,
+                unloaded_actions: actions,
+                reclaimed_mb: 0,
+                sufficient: true,
+                message: "No NVIDIA GPU detected (nvidia-smi unavailable); CPU-only fallback — coPPeR will run on system RAM.".to_string(),
+            };
+        }
+        VramProbe::DriverError(reason) => {
+            // The tool/driver exists but failed: refuse GPU inference
+            // instead of pretending this is a CPU-only machine.
+            return VramGuardReport {
+                initial_free_mb: 0,
+                final_free_mb: 0,
+                total_mb: 0,
+                required_mb,
+                unloaded_actions: actions,
+                reclaimed_mb: 0,
+                sufficient: false,
+                message: format!(
+                    "NVIDIA driver error ({reason}); coPPeR inference refused until the driver responds. Repair the NVIDIA driver or free GPU memory, then retry."
+                ),
+            };
+        }
     };
 
     if initial.free_mb >= required_mb {
@@ -232,7 +375,7 @@ pub fn ensure_vram_for_copper_with_env(env: &dyn VramEnv, required_mb: u64) -> V
         if attempt > 0 {
             env.sleep_ms(RECLAIM_POLL_INTERVAL_MS);
         }
-        if let Some(snap) = env.query_vram() {
+        if let VramProbe::Reading(snap) = env.query_vram() {
             final_snap = snap;
             sufficient = snap.free_mb >= required_mb;
         }
@@ -285,7 +428,7 @@ mod tests {
     /// recorded unload calls and sleeps. Exercises every guard branch
     /// without touching LM Studio, Ollama or the real GPU.
     struct MockVramEnv {
-        snapshots: RefCell<VecDeque<Option<VramSnapshot>>>,
+        probes: RefCell<VecDeque<VramProbe>>,
         lms_available: bool,
         lms_calls: RefCell<Vec<String>>,
         ollama_models: RefCell<Vec<String>>,
@@ -294,8 +437,20 @@ mod tests {
 
     impl MockVramEnv {
         fn new(snapshots: Vec<Option<VramSnapshot>>) -> Self {
+            Self::with_probes(
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| match snapshot {
+                        Some(snap) => VramProbe::Reading(snap),
+                        None => VramProbe::NoTool,
+                    })
+                    .collect(),
+            )
+        }
+
+        fn with_probes(probes: Vec<VramProbe>) -> Self {
             Self {
-                snapshots: RefCell::new(snapshots.into()),
+                probes: RefCell::new(probes.into()),
                 lms_available: true,
                 lms_calls: RefCell::new(Vec::new()),
                 ollama_models: RefCell::new(vec!["qwen3:32b".to_string()]),
@@ -315,8 +470,11 @@ mod tests {
     }
 
     impl VramEnv for MockVramEnv {
-        fn query_vram(&self) -> Option<VramSnapshot> {
-            self.snapshots.borrow_mut().pop_front().flatten()
+        fn query_vram(&self) -> VramProbe {
+            self.probes
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(VramProbe::NoTool)
         }
 
         fn unload_lm_studio(&self) -> Result<String, String> {
@@ -417,6 +575,18 @@ mod tests {
         assert!(report.message.contains("CPU-only"));
         assert!(report.unloaded_actions.is_empty());
         assert_eq!(report.total_mb, 0);
+    }
+
+    #[test]
+    fn driver_error_refuses_inference_instead_of_cpu_fallback() {
+        let env = MockVramEnv::with_probes(vec![VramProbe::DriverError(
+            "NVML driver/library version mismatch".to_string(),
+        )]);
+        let report = ensure_vram_for_copper_with_env(&env, 3_200);
+        assert!(!report.sufficient);
+        assert!(report.message.contains("driver error"));
+        assert!(!report.message.contains("CPU-only"));
+        assert!(report.unloaded_actions.is_empty());
     }
 
     #[test]

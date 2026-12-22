@@ -8,8 +8,15 @@ if not exist "%VENV_PY%" (
     exit /b 1
 )
 
+set "COPPER_LAUNCH_ROOT=%ROOT%"
+set "POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%POWERSHELL_EXE%" (
+    echo [coPPeR] Error: Windows PowerShell not found at "%POWERSHELL_EXE%"
+    exit /b 1
+)
+
 echo [coPPeR] Launching WebView2 workspace via PowerShell...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%VENV_PY%' -ArgumentList 'app/workspace_app.py' -WorkingDirectory '%ROOT%'"
+"%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:VENV_PY -ArgumentList 'app/workspace_app.py' -WorkingDirectory $env:COPPER_LAUNCH_ROOT"
 
 echo [coPPeR] Workspace launched. Backend at http://127.0.0.1:8088 | WebView2 window opened.
 

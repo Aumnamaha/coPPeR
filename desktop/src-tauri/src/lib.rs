@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// Shared application state: SQLite connection plus well-known directories.
 pub struct AppState {
@@ -331,8 +331,13 @@ async fn get_backend_status(state: tauri::State<'_, AppState>) -> Result<Backend
 /// then Mode B (local Python FastAPI uvicorn backend), then Mode C
 /// (clean public-setup guidance error with zero internal dev paths).
 #[tauri::command]
-fn start_local_backend(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    backend_runtime::start_local_backend_with_state(state.inner()).map(|o| o.detail)
+async fn start_local_backend(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        backend_runtime::start_local_backend_with_state(state.inner()).map(|o| o.detail)
+    })
+    .await
+    .map_err(|e| format!("backend start task failed: {e}"))?
 }
 
 /* ------------------------------------------------------------------ */
@@ -343,12 +348,15 @@ fn start_local_backend(state: tauri::State<'_, AppState>) -> Result<String, Stri
 /// (`lms unload --all` + Ollama `keep_alive: 0` eviction when free VRAM is
 /// below `required_mb`) and emits `copper://vram-updated` for the UI banner.
 #[tauri::command]
-fn check_and_reclaim_vram_for_copper(
+async fn check_and_reclaim_vram_for_copper(
     app: AppHandle,
     required_mb: Option<u64>,
 ) -> Result<vram_guard::VramGuardReport, String> {
     let required = required_mb.unwrap_or(vram_guard::DEFAULT_REQUIRED_MB);
-    let report = vram_guard::ensure_vram_for_copper(required);
+    let report =
+        tauri::async_runtime::spawn_blocking(move || vram_guard::ensure_vram_for_copper(required))
+            .await
+            .map_err(|e| format!("VRAM guard task failed: {e}"))?;
     let _ = app.emit("copper://vram-updated", &report);
     Ok(report)
 }

@@ -1525,7 +1525,10 @@ pub async fn list_available_models(
     installed.extend(copper_server);
     installed.extend(lm_studio);
     installed.extend(ollama);
-    installed.extend(scan_lmstudio_models_dir());
+    let lmstudio_scan = tauri::async_runtime::spawn_blocking(scan_lmstudio_models_dir)
+        .await
+        .unwrap_or_default();
+    installed.extend(lmstudio_scan);
 
     // Deduplicate by id, keeping the first occurrence.
     let mut seen = std::collections::HashSet::new();
@@ -1542,7 +1545,7 @@ pub struct SetActiveModelOutcome {
 }
 
 #[tauri::command]
-pub fn set_active_model(
+pub async fn set_active_model(
     app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
@@ -1554,9 +1557,13 @@ pub fn set_active_model(
     };
     // Automatic VRAM verification + previous-model unload when coPPeR is
     // the newly active model (default 3200 MiB for the coPPeR-2B runtime).
+    // Blocking probes run on a worker thread; the DB mutex is already dropped.
     let vram_report = if copper_selected {
-        let report =
-            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB);
+        let report = tauri::async_runtime::spawn_blocking(|| {
+            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB)
+        })
+        .await
+        .map_err(|e| format!("VRAM guard task failed: {e}"))?;
         let _ = app.emit("copper://vram-updated", &report);
         Some(report)
     } else {
@@ -1574,9 +1581,15 @@ pub fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<(), 
     Ok(())
 }
 
+/// Cloud BYOK key storage is intentionally disabled in this build: no
+/// request path reads these keys at send time, so accepting them would
+/// silently store credentials that are never used.
 #[tauri::command]
-pub fn store_model_api_key(model_id: String, key: String) -> Result<(), String> {
-    store_api_key(&model_id, &key)
+pub fn store_model_api_key(_model_id: String, _key: String) -> Result<(), String> {
+    Err(
+        "Cloud API key storage (BYOK) is disabled in this build; custom endpoints run without credentials."
+            .to_string(),
+    )
 }
 
 /* ------------------------------------------------------------------ */

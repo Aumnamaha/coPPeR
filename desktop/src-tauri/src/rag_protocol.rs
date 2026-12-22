@@ -1445,7 +1445,12 @@ pub async fn inspect_document(
         get_document(&conn, &doc_id).ok_or_else(|| "document not found".to_string())?
     };
 
-    let content = fs::read_to_string(&doc.stored_path).unwrap_or_default();
+    let stored_path = doc.stored_path.clone();
+    let content = tauri::async_runtime::spawn_blocking(move || {
+        fs::read_to_string(&stored_path).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     let client = short_http_client();
     if let Some(base) = detect_backend(&client).await {
         let body = serde_json::json!({ "file_name": doc.file_name, "content": content });
@@ -1562,8 +1567,13 @@ pub async fn chat_and_prepare_edit(
     // free VRAM before invoking inference and automatically unload previous
     // LM Studio / Ollama models when it is insufficient.
     let vram_report = if copper_active {
-        let report =
-            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB);
+        // Blocking nvidia-smi / lms / Ollama probes run on a worker thread so
+        // the UI event loop is never stalled; no DB mutex is held here.
+        let report = tauri::async_runtime::spawn_blocking(|| {
+            crate::vram_guard::ensure_vram_for_copper(crate::vram_guard::DEFAULT_REQUIRED_MB)
+        })
+        .await
+        .map_err(|e| format!("VRAM guard task failed: {e}"))?;
         let _ = app.emit("copper://vram-updated", &report);
         if !report.sufficient {
             // Refuse to launch coPPeR inference while VRAM remains insufficient.

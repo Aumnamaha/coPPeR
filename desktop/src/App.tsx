@@ -236,15 +236,6 @@ export default function App() {
     }
   };
 
-  const storeKey = async (id: string, key: string) => {
-    try {
-      await invokeCmd("store_model_api_key", { modelId: id, key });
-      setNotice("API key stored in the OS keychain.");
-    } catch (err) {
-      setNotice(String(err));
-    }
-  };
-
   /* ---------------- backend ---------------- */
 
   const startBackend = async () => {
@@ -674,7 +665,6 @@ export default function App() {
         onSetActive={(id) => void setActive(id)}
         onDelete={(id) => void deleteModel(id)}
         onProbe={() => void probeModels()}
-        onStoreKey={(id, key) => void storeKey(id, key)}
       />
 
       {gateOpen && (
