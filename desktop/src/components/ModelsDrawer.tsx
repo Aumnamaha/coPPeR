@@ -232,8 +232,9 @@ export default function ModelsDrawer({
           Scans <span className="font-mono">%USERPROFILE%\.lmstudio\models</span>,
           probes <span className="font-mono">:8001</span> (coPPeR server),{" "}
           <span className="font-mono">:1234</span> (LM Studio) and{" "}
-          <span className="font-mono">:11434</span> (Ollama). API keys are stored
-          in the OS keychain, never in SQLite.
+          <span className="font-mono">:11434</span> (Ollama). Cloud API key
+          storage (BYOK) is disabled in this build; keys are never written to
+          SQLite or disk.
         </footer>
       </aside>
     </div>

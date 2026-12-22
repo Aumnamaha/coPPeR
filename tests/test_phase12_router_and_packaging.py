@@ -22,10 +22,18 @@ from app.inference_server import app as fastapi_app
 
 
 def _reset_model_router_cache():
-    """Reset the lazy-loaded ModelRouter singleton in inference_server."""
+    """Reset both lazy-loaded ModelRouter singletons.
+
+    `inference_server._model_router` holds the endpoint's reference, and
+    `model_router._router` is the process-wide singleton returned by
+    `get_model_router()`. Clearing only the first leaks the active profile
+    between tests.
+    """
     import app.inference_server as inf_mod
+    import app.model_router as mr_mod
 
     inf_mod._model_router = None
+    mr_mod._router = None
 
 
 @pytest.fixture(autouse=True)
@@ -290,6 +298,13 @@ class TestLaunchCoPPeR:
 # ========================================================================
 
 
+_BUILD_VENV_PY = _root / "build" / ".venv" / "Scripts" / "python.exe"
+_requires_build_venv = pytest.mark.skipif(
+    not _BUILD_VENV_PY.is_file(),
+    reason="packaged-artifact check: build/.venv must exist after the Windows build step",
+)
+
+
 class TestBuildWindowsApp:
     """Tests for scripts/build_windows_app.py --check-only."""
 
@@ -297,12 +312,13 @@ class TestBuildWindowsApp:
         script = _root / "scripts" / "build_windows_app.py"
         assert script.exists()
 
+    @_requires_build_venv
     def test_check_only_mode_exit_zero(self, capsys):
         import subprocess
 
         result = subprocess.run(
             [
-                str(_root / "build\\.venv\\Scripts\\python.exe"),
+                str(_BUILD_VENV_PY),
                 str(_root / "scripts" / "build_windows_app.py"),
                 "--check-only",
             ],
@@ -315,12 +331,13 @@ class TestBuildWindowsApp:
         # --check-only should succeed (exit 0) even if PyInstaller is missing
         assert result.returncode == 0, f"--check-only failed: {result.stderr}"
 
+    @_requires_build_venv
     def test_help_mode(self):
         import subprocess
 
         result = subprocess.run(
             [
-                str(_root / "build\\.venv\\Scripts\\python.exe"),
+                str(_BUILD_VENV_PY),
                 str(_root / "scripts" / "build_windows_app.py"),
             ],
             check=False,
@@ -331,12 +348,13 @@ class TestBuildWindowsApp:
         )
         assert result.returncode == 0
 
+    @_requires_build_venv
     def test_invalid_mode(self):
         import subprocess
 
         result = subprocess.run(
             [
-                str(_root / "build\\.venv\\Scripts\\python.exe"),
+                str(_BUILD_VENV_PY),
                 str(_root / "scripts" / "build_windows_app.py"),
                 "--invalid",
             ],
