@@ -95,17 +95,15 @@ pub fn is_redirected_path(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Reads an environment variable and requires an absolute, non-redirected
@@ -1257,7 +1255,7 @@ pub fn active_gguf_model_path(conn: &Connection) -> Option<PathBuf> {
 
 /// Pinned llama.cpp release tag. The installer never queries
 /// `releases/latest`; it downloads only the fixed assets below.
-pub const LLAMA_RELEASE_TAG: &str = "b7000";
+pub const LLAMA_RELEASE_TAG: &str = "b7100";
 const LLAMA_RELEASE_BASE_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download";
 const ALLOWED_RUNTIME_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com"];
 const MAX_RUNTIME_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -1288,49 +1286,49 @@ pub const LLAMA_RELEASE_MANIFEST: &[PinnedRuntimeAsset] = &[
         os: "windows",
         arch: "x64",
         cuda: true,
-        asset_name: "llama-b7000-bin-win-cuda-12.4-x64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-win-cuda-12.4-x64.zip",
+        sha256: "4a312cef73d3aa019bc27e887da9e899bef38199bf909b3739e3ef643dffd7f2",
     },
     PinnedRuntimeAsset {
         os: "windows",
         arch: "x64",
         cuda: false,
-        asset_name: "llama-b7000-bin-win-x64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-win-cpu-x64.zip",
+        sha256: "a530dfaf4928f40d08f5f5eb4e6350f37409ce5310f56240d725c3b84aca93ee",
     },
     PinnedRuntimeAsset {
         os: "windows",
         arch: "arm64",
         cuda: false,
-        asset_name: "llama-b7000-bin-win-arm64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-win-cpu-arm64.zip",
+        sha256: "55e5f7e8ce864d1684e1321c7fc7ce6656fd057fa5376efe1e3083bbcd68a73f",
     },
     PinnedRuntimeAsset {
         os: "macos",
         arch: "arm64",
         cuda: false,
-        asset_name: "llama-b7000-bin-macos-arm64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-macos-arm64.zip",
+        sha256: "c54e7997d8dc4bc85d2166de14619cdafdd82aba34aadc15046668320e78ed63",
     },
     PinnedRuntimeAsset {
         os: "macos",
         arch: "x64",
         cuda: false,
-        asset_name: "llama-b7000-bin-macos-x64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-macos-x64.zip",
+        sha256: "fec57f35bf4c0bfb3bbd12e5d4a73de27d7a9938737aedb41e436adae215ab0c",
     },
     PinnedRuntimeAsset {
         os: "linux",
         arch: "x64",
         cuda: false,
-        asset_name: "llama-b7000-bin-ubuntu-x64.zip",
-        sha256: "",
+        asset_name: "llama-b7100-bin-ubuntu-x64.zip",
+        sha256: "a34d005333ede5f4f1c327667cce2546ef77ced1263b666199d97896b8e1e09e",
     },
     PinnedRuntimeAsset {
         os: "linux",
         arch: "arm64",
         cuda: false,
-        asset_name: "llama-b7000-bin-ubuntu-arm64.zip",
+        asset_name: "llama-b7100-bin-ubuntu-arm64.zip",
         sha256: "",
     },
 ];
@@ -1960,33 +1958,33 @@ mod tests {
     #[test]
     fn pinned_manifest_selection_uses_fixed_tag_and_assets() {
         let cuda = pinned_runtime_asset("windows", "x64", true).unwrap();
-        assert_eq!(cuda.asset_name, "llama-b7000-bin-win-cuda-12.4-x64.zip");
+        assert_eq!(cuda.asset_name, "llama-b7100-bin-win-cuda-12.4-x64.zip");
         assert!(cuda.cuda);
         let cpu = pinned_runtime_asset("windows", "x64", false).unwrap();
-        assert_eq!(cpu.asset_name, "llama-b7000-bin-win-x64.zip");
+        assert_eq!(cpu.asset_name, "llama-b7100-bin-win-cpu-x64.zip");
         assert_eq!(
             pinned_runtime_asset("linux", "x64", true)
                 .unwrap()
                 .asset_name,
-            "llama-b7000-bin-ubuntu-x64.zip"
+            "llama-b7100-bin-ubuntu-x64.zip"
         );
         assert_eq!(
             pinned_runtime_asset("macos", "arm64", false)
                 .unwrap()
                 .asset_name,
-            "llama-b7000-bin-macos-arm64.zip"
+            "llama-b7100-bin-macos-arm64.zip"
         );
         assert!(pinned_runtime_asset("windows", "arm64", false).is_some());
         assert!(pinned_runtime_asset("solaris", "x64", false).is_none());
         let url = pinned_runtime_url(&cpu);
-        assert!(url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/b7000/"));
+        assert!(url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/b7100/"));
         assert!(!url.contains("latest"));
     }
 
     #[test]
     fn https_url_validation_rejects_non_https_and_unknown_hosts() {
         let ok = reqwest::Url::parse(
-            "https://github.com/ggml-org/llama.cpp/releases/download/b7000/a.zip",
+            "https://github.com/ggml-org/llama.cpp/releases/download/b7100/a.zip",
         )
         .unwrap();
         assert!(validate_https_url(&ok, ALLOWED_RUNTIME_HOSTS).is_ok());

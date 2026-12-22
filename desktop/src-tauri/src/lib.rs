@@ -419,9 +419,9 @@ pub fn run() {
             rag_protocol::chat_and_prepare_edit,
             rag_protocol::confirm_apply_edit,
         ])
-        .setup(|app| {
+        .setup(|_app| {
             #[cfg(target_os = "windows")]
-            webview2_hooks::install_webview2_hooks(app.handle())?;
+            webview2_hooks::install_webview2_hooks(_app.handle())?;
             Ok(())
         })
         .build(tauri::generate_context!())
