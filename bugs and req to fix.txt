@@ -1,0 +1,4 @@
+Engine auto-install failed: download failed: error following redirect for url (https://github.com/ggml-org/llama.cpp/releases/download/b7100/llama-b7100-bin-win-cpu-x64.zip)
+No NVIDIA GPU detected (nvidia-smi unavailable); CPU-only fallback — coPPeR will run on system RAM. (must involve amd gpu compatibility)
+sha256 is not available for the downloaded file, please verify the integrity of the file manually.
+base cooper model is not woking properly , please check the installation steps and ensure all dependencies are met.
